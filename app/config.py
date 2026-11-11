@@ -11,12 +11,16 @@ SOURCES = {
     "arbeitsagentur": "Arbeitsagentur",
     "stepstone": "StepStone",
     "absolventa": "Absolventa",
+    "companies": "Company career sites",
 }
 MAX_LOCATIONS = 20
 MAX_TERMS = 50
 MAX_WORDS = 100
 MAX_TEXT = 100
+MAX_COMPANIES = 200
+MAX_URL = 500
 RADIUS_KM = (5, 200)
+WEB_ADDRESS = re.compile(r"https?://[^\s/?#]+\.[^\s/?#]+(?:[/?#]\S*)?", re.IGNORECASE)
 
 DEFAULTS = {
     "locations": [],
@@ -24,6 +28,7 @@ DEFAULTS = {
     "sites": list(SOURCES),
     "exclude_title": [],
     "keep_title": [],
+    "companies": [],
 }
 NOT_READY = "Set up your search first: open “Search settings”, add at least one place and one search term, and save."
 
@@ -125,9 +130,24 @@ def validate(data):
             errors.append("Title filter words need a letter or digit: " + ", ".join(bad))
         filters[key] = words
 
+    companies, bad, seen = [], [], set()
+    for value in data.get("companies") if isinstance(data.get("companies"), list) else []:
+        url = value.strip() if isinstance(value, str) else ""
+        if not url:
+            continue
+        if len(url) > MAX_URL or not WEB_ADDRESS.fullmatch(url):
+            bad.append(url[:60])
+        elif url.lower() not in seen:
+            seen.add(url.lower())
+            companies.append(url)
+    if bad:
+        errors.append("Company career pages need full web addresses starting with https://: " + ", ".join(bad))
+    if len(companies) > MAX_COMPANIES:
+        errors.append(f"Use at most {MAX_COMPANIES} company career pages.")
+
     if errors:
         return None, errors
-    return {"locations": locations, "terms": terms, "sites": sites, **filters}, []
+    return {"locations": locations, "terms": terms, "sites": sites, **filters, "companies": companies}, []
 
 
 def load(path):

@@ -1,6 +1,6 @@
 # JobSearch
 
-Scrapes job boards for your search terms around the places you pick on a map, lists the results on a page in your browser, and can pass jobs to [career-ops](https://github.com/career-ops-hq/career-ops), which scores them against your CV.
+Scrapes job boards and companies' own career sites for your search terms around the places you pick on a map, lists the results on a page in your browser, and can pass jobs to [career-ops](https://github.com/career-ops-hq/career-ops), which scores them against your CV.
 
 Everything runs on your machine. No account is needed.
 
@@ -9,7 +9,7 @@ This file is the only documentation of the project, including the bundled `app/c
 ## How it works
 
 1. **Choose:** In the viewer, “Search settings” sets the places (pins with a radius on a map), the search terms, the title filter and the sources.
-2. **Collect:** `app/scraper.py` queries the job boards for every search term and place and replaces the previous results with what it finds.
+2. **Collect:** `app/scraper.py` queries the job boards for every search term and place, then the career sites of the companies it has come across, and replaces the previous results with what it finds.
 3. **Review:** `app/viewer.html` lists the jobs with filters, a search box and keyboard shortcuts.
 4. **Evaluate:** One click sends a job and its description to the career-ops inbox, where it is scored against your CV.
 
@@ -47,12 +47,14 @@ The top level holds only this README, `jobsearch.py` to start the program and `.
 | `app/config.py` | loads, checks and saves the search settings |
 | `app/places.py` | place lookup with OpenStreetMap and the distance check |
 | `app/sources.py` | sources that do not go through JobSpy |
+| `app/companies.py` | company career sites: recognizing them, remembering them and reading their jobs |
 | `app/career_ops.py` | sends jobs to career-ops |
 | `app/vendor/leaflet/` | the map library, see [Third-party code](#third-party-code) |
 | `app/settings.json` | your search settings, written on the first save, not in Git |
 | `app/output/jobs.json` | all collected jobs, not in Git |
 | `app/output/jobs.js` | the same data as a script for the viewer, not in Git |
 | `app/output/places.json` | places already looked up, not in Git |
+| `app/output/companies.json` | company career sites found so far, not in Git |
 | `app/career-ops/` | career-ops, see [Third-party code](#third-party-code) |
 
 ## Your data stays on your machine
@@ -61,8 +63,8 @@ The repository contains only the program. Everything you set up or collect is ex
 
 | What | Where |
 |---|---|
-| your search: places, search terms, title filter, sources | `app/settings.json` |
-| scraped jobs and looked-up places | `app/output/` |
+| your search: places, search terms, title filter, sources, company career pages | `app/settings.json` |
+| scraped jobs, looked-up places and company career sites found | `app/output/` |
 | your CV, profile and documents for career-ops | `app/career-ops/cv.md`, `app/career-ops/config/profile.yml`, `app/career-ops/modes/_profile.md`, `app/career-ops/portals.yml`, `app/career-ops/documents/` |
 | career-ops inbox, reports, job descriptions and generated CVs | `app/career-ops/data/`, `app/career-ops/reports/`, `app/career-ops/jds/`, `app/career-ops/output/` |
 
@@ -77,12 +79,13 @@ The “Search settings” button in the viewer opens a window with a world map. 
 | Locations | places to search from, each with its own radius of 5 to 200 km |
 | Search terms | job titles or keywords, one per line; every term is searched at every place |
 | Title filter | words that drop a job by its title, and words that keep it anyway |
-| Sources | job boards to query |
+| Sources | job boards to query, and “Company career sites”, see [Company career sites](#company-career-sites) |
+| Company career pages | optional links to career pages of companies you want included, one per line |
 
 - **Pins:** A click on the map sets a pin on the nearest town, because the job boards search by place name, not by coordinates. A dragged pin moves to the nearest town where it is dropped. The slider under each place sets its radius, and the circle on the map follows.
 - **City search:** The search box lists up to five matching towns, for example the Cambridge in England and the one in the USA. It searches when you press Enter, not while you type, because OpenStreetMap allows one lookup per second.
 - **Place names:** The job boards get the name in the place's own language, for example “München” rather than “Munich”.
-- **Searches per run:** The window counts the searches a run makes: search terms times places times the sources that cover each place.
+- **Searches per run:** The window counts the searches a run makes: search terms times places times the sources that cover each place. Company career sites are read once per run, not per term and place, and are named separately.
 - **Saving:** “Save” applies from the next run, “Save and scrape” starts one right away. While a run is going, saving is blocked. Settings without a place, a search term or a source are not saved; the window says why.
 - **Broken file:** If `app/settings.json` cannot be read, the terminal says so and no search is set up until you save again.
 - **Command line:** `--sites` replaces the chosen sources for that run. A viewer started with `--sites` uses it for every run it starts.
@@ -119,12 +122,12 @@ The remaining settings are constants at the top of `app/scraper.py`.
 - **One job, one entry:** Same title, same company and same city count as the same job, whichever board it came from. This is also how the job ID is built. The links of all boards are collected in that entry. Titles in other scripts, such as Japanese or Cyrillic, get IDs of their own and do not merge.
 - **City:** The city of a job is the first part of its location. A location that only names a country, such as “Netherlands”, or only the state of North Rhine-Westphalia counts as no city.
 - **Failing source:** If a query fails, the run continues. The error is printed in the terminal.
-- **Loading descriptions:** LinkedIn, the Arbeitsagentur, StepStone and Absolventa return no description in their search results. The scraper loads it afterwards, one job at a time, at most twice per job and at most `MAX_DETAILS` jobs per source and run. If a job is listed on several sources, the Arbeitsagentur, StepStone and Absolventa are asked first and LinkedIn last. A posting date found on the job page fills in a missing one.
+- **Loading descriptions:** LinkedIn, the Arbeitsagentur, StepStone, Absolventa and some company career sites (SmartRecruiters, JOIN, Softgarden) return no description in their search results. The scraper loads it afterwards, one job at a time, at most twice per job and at most `MAX_DETAILS` jobs per source and run. If a job is listed on several sources, the Arbeitsagentur, StepStone and Absolventa are asked first and LinkedIn last. A posting date found on the job page fills in a missing one.
 - **Blocking source:** After five failed requests in a row the scraper leaves that source alone for the rest of the run. The remaining jobs follow on the next run.
 - **JobSpy dependency:** Loading LinkedIn descriptions uses an internal JobSpy function, which may change with a library update. If it does, LinkedIn is skipped when loading descriptions and everything else keeps working.
 - **Checkpoints:** The data is saved once after the search and again after loading descriptions, so an interrupted run loses no results.
 - **Every run replaces the stored jobs:** After a run, `app/output/jobs.json` holds only the jobs that run found. A job found again keeps its description, so it is not loaded twice, and the time it was first found, so “New in last run” still shows only new jobs. Its links and search terms come from the current run.
-- **Jobs that stay:** Jobs sent to career-ops stay even when a run no longer finds them. If a source fails during a run, for example because there is no connection or LinkedIn blocks, its jobs from the previous run stay as well, so a run without internet deletes nothing. A run that is interrupted before the search has finished leaves the stored jobs unchanged.
+- **Jobs that stay:** Jobs sent to career-ops stay even when a run no longer finds them. If a source fails during a run, for example because there is no connection or LinkedIn blocks, its jobs from the previous run stay as well, so a run without internet deletes nothing. The same holds for each company career site on its own. A run that is interrupted before the search has finished leaves the stored jobs unchanged.
 - **Saved, applied and hidden jobs:** Saved and applied jobs stay visible through the copy the viewer keeps, see [The viewer](#the-viewer). Hidden jobs disappear once no run finds them; if one is found again, it is still hidden.
 
 ### Sources
@@ -137,6 +140,7 @@ The remaining settings are constants at the top of `app/scraper.py`.
 | `arbeitsagentur` | arbeitsagentur.de | Germany | job search API | the place's radius | loaded afterwards |
 | `stepstone` | stepstone.de | Germany | result page | fixed by StepStone, then checked by distance | loaded afterwards |
 | `absolventa` | absolventa.de | Germany | result pages | fixed by Absolventa, then checked by distance | loaded afterwards |
+| `companies` | the companies' own career sites | all | public job feeds of the companies' applicant tracking systems | checked by distance | mostly in the feed, otherwise loaded afterwards |
 
 - **JobSpy:** Indeed, LinkedIn and Glassdoor are queried through the JobSpy library. Indeed and Glassdoor have one site per country; the scraper uses the site of the place's country and skips the source where JobSpy knows no site. LinkedIn gets the place with its country, for example “Amsterdam, Netherlands”. JobSpy works in miles, so the radius is converted.
 - **Germany only:** The Arbeitsagentur (the German Federal Employment Agency), StepStone and Absolventa only list jobs in Germany and are only asked for places in Germany. The settings window shows for each place which of the chosen sources are skipped there.
@@ -145,6 +149,34 @@ The remaining settings are constants at the top of `app/scraper.py`.
 - **Absolventa:** A job board for graduates and entry-level jobs. There is no API. The scraper reads the result pages per search term and place, 20 jobs per page, and moves on to the next page only while a page is full and `RESULTS_PER_SEARCH` is not reached. Absolventa sorts by distance and shows no posting date in its results, so `--hours` and `HOURS_OLD` do not apply to it; the date is taken from the job page when its description is loaded. A trailing “...” that some advertisers add to their titles is removed.
 - **Distance check:** StepStone and Absolventa search with their own fixed radius. The scraper therefore looks up the town of each of their results, see [Place lookup](#place-lookup), and drops jobs farther from the pin than its radius. A job that names several towns is kept when one of them is inside. Jobs whose town cannot be found are kept.
 - **Not included:** Google Jobs currently returns no data through JobSpy, XING requires a login, and Arbeitnow and service.bund.de offer no search and returned very few relevant jobs. Berufsstart.de was tested in October 2026: across all search terms it listed at most 33 jobs nationwide.
+
+### Company career sites
+
+Many jobs are posted on a company's own career site first, and some never reach a job board, so fewer people apply. There is no free database of all career sites, so the scraper builds its own list in `app/output/companies.json`:
+
+1. **Finding companies:** Indeed often names the page where a job is really posted. If that page belongs to one of the systems below, the company is added to the list. Every run can add more.
+2. **Your own companies:** Links in “Company career pages” in the search settings are read as well. A link to a company website works if the page links to one of the systems below.
+3. **Reading the jobs:** With “Company career sites” chosen, each run reads all open jobs of every company on the list, six companies at a time.
+4. **Filtering:** A job is kept when its title contains one of your search terms and one of its places lies within the radius of one of your pins. The search terms are matched loosely: case, spaces and hyphens do not matter, so `Softwareentwickler` matches “Software-Entwickler (m/w/d)” and `Solution engineer` matches “Solutions Engineer”. The title filter applies as usual. A fully remote job is kept when the system states its country and that is the country of a pin.
+
+| System | How it is read |
+|---|---|
+| Personio | XML feed |
+| SmartRecruiters | public API, only jobs in the countries of your pins |
+| Workday | public API, searched with each search term, at most 100 results per term |
+| Recruitee | public API |
+| Teamtailor | RSS feed |
+| Greenhouse | public API |
+| Lever | public API |
+| JOIN | public API, including the salary where the company shows it |
+| Softgarden | job list page |
+
+- **Same job, one entry:** A job found on a board and on the career site is one entry with both links, because the company keeps the name it had on the board. The “Company site” source in the viewer shows these jobs; a job whose only link is “Company site” is on no board the run searched.
+- **Posting age:** Career sites list only open jobs, so `--hours` and `HOURS_OLD` do not apply. The posting date is kept where the system states one.
+- **Forgetting companies:** A company found on a board is dropped from the list when no board has linked to it and none of its jobs has matched for 60 days, or when its career site could not be read in three runs in a row. It comes back when a board links to it again. Your own links stay until you remove them.
+- **Custom domains:** Recruitee and Teamtailor career sites often run under the company's own domain. The scraper recognizes them from the shape of the link and asks the site once to confirm; addresses that turn out to be something else are not asked again for 30 days. At most 20 such checks are made per run.
+- **Not included:** SAP SuccessFactors career sites have no feed and their job pages carry no structured data. The Arbeitsagentur links mostly point to other job boards, not to companies.
+- **Settings:** The limits are constants at the top of `app/companies.py`: `WORKERS` (companies read at the same time), `FORGET_DAYS`, `MAX_FAILURES`, `MAX_PROBES` and the page limits.
 
 ## The local server
 

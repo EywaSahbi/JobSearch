@@ -74,6 +74,8 @@ function build() {
             <label class="ss-sub">… unless the title contains<textarea id="ss-keep" rows="2" spellcheck="false"></textarea></label>
           </div>
           <fieldset class="ss-field ss-sources"><legend>Sources</legend><div id="ss-sources"></div></fieldset>
+          <label class="ss-field"><span>Company career pages <small>optional, one link per line; read by “Company career sites” in addition to the companies found automatically</small></span>
+            <textarea id="ss-companies" rows="3" spellcheck="false" placeholder="https://company.jobs.personio.de"></textarea></label>
         </section>
       </div>
       <div class="ss-foot">
@@ -194,15 +196,18 @@ function render() {
 function count() {
   if (!state) return;
   const sites = chosenSites();
-  const perTerm = state.locations.reduce((n, place) => n + sites.filter((site) => covers(site, place.country)).length, 0);
+  const boards = sites.filter((site) => site !== 'companies');
+  const perTerm = state.locations.reduce((n, place) => n + boards.filter((site) => covers(site, place.country)).length, 0);
   const total = perTerm * lines('#ss-terms').length;
-  $('#ss-count').textContent = `${total} ${total === 1 ? 'search' : 'searches'} per run`;
+  const extra = sites.includes('companies') ? ' + company career sites' : '';
+  $('#ss-count').textContent = `${total} ${total === 1 ? 'search' : 'searches'} per run${extra}`;
 }
 
 function fill() {
   $('#ss-terms').value = state.terms.join('\n');
   $('#ss-exclude').value = state.exclude_title.join('\n');
   $('#ss-keep').value = state.keep_title.join('\n');
+  $('#ss-companies').value = (state.companies || []).join('\n');
   $('#ss-sources').innerHTML = sources.map((s) => {
     const only = s.countries && s.countries.length === 1 && s.countries[0] === 'de' ? ' <small>Germany only</small>' : '';
     return `<label><input type="checkbox" value="${esc(s.name)}"${state.sites.includes(s.name) ? ' checked' : ''}> ${esc(s.label)}${only}</label>`;
@@ -296,6 +301,7 @@ function collect() {
     sites: chosenSites(),
     exclude_title: lines('#ss-exclude'),
     keep_title: lines('#ss-keep'),
+    companies: lines('#ss-companies'),
   };
 }
 

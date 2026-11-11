@@ -352,7 +352,7 @@ const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? esc(u) : '#');
 const localDate = (d) => d.toLocaleDateString('sv');
 const TODAY = localDate(new Date());
 
-const SITES = { indeed: 'Indeed', linkedin: 'LinkedIn', glassdoor: 'Glassdoor', arbeitsagentur: 'Arbeitsagentur', stepstone: 'StepStone', absolventa: 'Absolventa' };
+const SITES = { indeed: 'Indeed', linkedin: 'LinkedIn', glassdoor: 'Glassdoor', arbeitsagentur: 'Arbeitsagentur', stepstone: 'StepStone', absolventa: 'Absolventa', companies: 'Company site' };
 const TYPES = { fulltime: 'Full-time', parttime: 'Part-time', internship: 'Internship', contract: 'Contract', temporary: 'Temporary' };
 const TABS = [['open', 'Open'], ['new', 'New in last run'], ['saved', 'Saved'], ['applied', 'Applied'], ['hidden', 'Hidden']];
 const PAGE = 300;

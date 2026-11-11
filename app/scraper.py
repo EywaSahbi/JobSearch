@@ -15,6 +15,7 @@ from jobspy import scrape_jobs
 from jobspy.model import Country
 
 import career_ops
+import companies
 import config
 import places
 import sources
@@ -33,6 +34,7 @@ VIEWER = ROOT / "viewer.html"
 SETTINGS_FILE = ROOT / "settings.json"
 CAREER_OPS_DIR = ROOT / "career-ops"
 PLACES = places.Places(OUTPUT_DIR / "places.json")
+COMPANIES = companies.Registry(OUTPUT_DIR / "companies.json")
 
 JOBSPY_COUNTRIES = {
     country.value[1].split(":")[-1]: country
@@ -126,10 +128,13 @@ def carry(rec, old):
     return rec
 
 
-def retain(db, old, failed, keep_ids, now):
+def retain(db, old, failed, keep_ids, now, lost_prefixes=()):
     kept = 0
     for job_id, job in old.items():
-        lost = {site: url for site, url in job["links"].items() if site in failed}
+        lost = {
+            site: url for site, url in job["links"].items()
+            if site in failed or (site == "companies" and url.startswith(tuple(lost_prefixes)))
+        }
         if job_id in db:
             for site, url in lost.items():
                 db[job_id]["links"].setdefault(site, url)
@@ -165,7 +170,7 @@ def plan(settings, sites):
     groups = []
     for term in settings["terms"]:
         for location in settings["locations"]:
-            here = [site for site in sites if covers(site, location["country"])]
+            here = [site for site in sites if site != "companies" and covers(site, location["country"])]
             if here:
                 groups.append((term, location, here))
     return groups
@@ -195,12 +200,42 @@ def no_progress(phase, done, total, text):
     pass
 
 
-def scrape(old, settings, sites, hours_old, now, progress=no_progress, places=PLACES):
+def add_rows(db, old, rows, now, rules):
+    new = dropped = 0
+    for row, term in rows:
+        if excluded(row.get("title"), rules):
+            dropped += 1
+            continue
+        rec = to_record(row, term, now)
+        if rec["id"] not in db:
+            carry(rec, old.get(rec["id"]))
+            new += rec["id"] not in old
+        merge(db, rec)
+    return new, dropped
+
+
+def scrape_companies(db, old, settings, now, rules, progress, places, registry, start, total):
+    weight = total - start
+
+    def step(done, count, name):
+        progress("search", start + weight * done // max(count, 1), total, f"Company sites: {done} of {count} ({name})")
+
+    rows, failed, count = registry.collect(settings, places, now[:10], NO_CITY, step)
+    new, dropped = add_rows(db, old, rows, now, rules)
+    note = f", {len(failed)} could not be read" if failed else ""
+    print(f"[companies] {count} company career sites: {len(rows) - dropped} matching jobs{note}", flush=True)
+    return new, dropped, failed, count
+
+
+def scrape(old, settings, sites, hours_old, now, progress=no_progress, places=PLACES, registry=COMPANIES):
     rules = title_rules(settings)
     groups = plan(settings, sites)
-    total = sum(len(here) for _, _, here in groups)
-    db, failed = {}, set()
+    searches = sum(len(here) for _, _, here in groups)
+    with_companies = "companies" in sites
+    total = searches + (max(3, searches // 3) if with_companies else 0)
+    db, failed, lost_prefixes = {}, set(), []
     new = dropped = done = 0
+    registry.start()
     for term, location, here in groups:
         inside = places.within(location)
         counts = []
@@ -213,6 +248,7 @@ def scrape(old, settings, sites, hours_old, now, progress=no_progress, places=PL
                 failed.add(site)
                 counts.append(f"{site}: error ({str(exc)[:60]})")
                 continue
+            registry.learn_rows(rows, now[:10])
             wanted = [row for row in rows if not excluded(row.get("title"), rules)]
             dropped += len(rows) - len(wanted)
             for row in wanted:
@@ -222,9 +258,16 @@ def scrape(old, settings, sites, hours_old, now, progress=no_progress, places=PL
                     new += rec["id"] not in old
                 merge(db, rec)
             counts.append(f"{site} {len(wanted)}")
-        print(f"[{done:>2}/{total}] {term} · {location['name']}: {', '.join(counts)}", flush=True)
+        print(f"[{done:>2}/{searches}] {term} · {location['name']}: {', '.join(counts)}", flush=True)
+    if with_companies:
+        found, skipped, broken, count = scrape_companies(db, old, settings, now, rules, progress, places, registry, done, total)
+        new, dropped = new + found, dropped + skipped
+        if count and len(broken) == count:
+            failed.add("companies")
+        lost_prefixes = [item["base"] for item in broken]
+    registry.save()
     print(f"{dropped} results dropped by the title filter")
-    return db, new, failed
+    return db, new, failed, lost_prefixes
 
 
 def linkedin_loader():
@@ -255,6 +298,7 @@ def detail_loaders():
     linkedin = linkedin_loader()
     if linkedin:
         loaders["linkedin"] = linkedin
+    loaders["companies"] = companies.details
     return loaders
 
 
@@ -332,8 +376,8 @@ def run_scrape(settings, sites, hours_old, fast, progress=no_progress):
     now = datetime.now().isoformat(timespec="seconds")
     old, _ = read_db(title_rules(settings))
     PLACES.reset()
-    db, new, failed = scrape(old, settings, sites, hours_old, now, progress)
-    kept = retain(db, old, failed, sent_to_career_ops(), now)
+    db, new, failed, lost_prefixes = scrape(old, settings, sites, hours_old, now, progress)
+    kept = retain(db, old, failed, sent_to_career_ops(), now, lost_prefixes)
     save(db, now, settings)
     if not fast:
         fetch_details(db, detail_loaders(), MAX_DETAILS, progress)
