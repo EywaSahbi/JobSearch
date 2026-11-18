@@ -15,12 +15,16 @@ This file is the only documentation of the project, including the bundled `app/c
 
 ## Getting started
 
-Requires Python 3.10 or newer.
+Requires Python 3.10 or newer and JobSpy 1.4.1 or a later 1.x version; older JobSpy versions do not work with this code. Once, in the project folder:
 
 ```
-pip install python-jobspy
+python3 -m venv .venv
+source .venv/bin/activate
+pip install "python-jobspy>=1.4.1,<2"
 python jobsearch.py
 ```
+
+On Windows the second line is `.venv\Scripts\activate`. The virtual environment in `.venv/` keeps JobSpy apart from the system's Python; macOS with Homebrew, for example, refuses `pip install` outside one. In a new terminal, activate it again before `python jobsearch.py`, or run `.venv/bin/python jobsearch.py` directly. The commands in this file assume an activated environment.
 
 The viewer opens at `http://127.0.0.1:8765`. Before the first run, open “Search settings” and add at least one place and one search term. After that the “Scrape now” button starts a run; `Ctrl+C` in the terminal stops the server.
 
@@ -134,7 +138,7 @@ The remaining settings are constants at the top of `app/scraper.py`.
 
 | Name | Website | Countries | Access | Radius | Description |
 |---|---|---|---|---|---|
-| `indeed` | indeed.com, the site of the place's country | about 70 | JobSpy | the place's radius | in the search results |
+| `indeed` | indeed.com, the site of the place's country | about 60 | JobSpy | the place's radius | in the search results |
 | `linkedin` | linkedin.com | all | JobSpy | the place's radius | loaded afterwards |
 | `glassdoor` | glassdoor.com, the site of the place's country | about 20 | JobSpy | the place's radius | in the search results |
 | `arbeitsagentur` | arbeitsagentur.de | Germany | job search API | the place's radius | loaded afterwards |

@@ -2,3 +2,4 @@ __pycache__/
 app/settings.json
 app/output/
 app/career-ops/documents/
+.venv/

@@ -12,7 +12,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from jobspy import scrape_jobs
-from jobspy.model import Country
+from jobspy.glassdoor.constant import domains as GLASSDOOR_DOMAINS
+from jobspy.indeed.constant import countries as INDEED_COUNTRIES, country_codes as INDEED_CODES
+from jobspy.model import Country, country_aliases
 
 import career_ops
 import companies
@@ -36,21 +38,17 @@ CAREER_OPS_DIR = ROOT / "career-ops"
 PLACES = places.Places(OUTPUT_DIR / "places.json")
 COMPANIES = companies.Registry(OUTPUT_DIR / "companies.json")
 
-JOBSPY_COUNTRIES = {
-    country.value[1].split(":")[-1]: country
-    for country in Country
-    if country not in (Country.US_CANADA, Country.WORLDWIDE)
-}
+JOBSPY_COUNTRIES = {code.lower(): country for country, code in INDEED_CODES.items()}
 COUNTRIES = {
     "indeed": set(JOBSPY_COUNTRIES),
-    "glassdoor": {code for code, country in JOBSPY_COUNTRIES.items() if len(country.value) > 2},
+    "glassdoor": {code for code, country in JOBSPY_COUNTRIES.items() if country in GLASSDOOR_DOMAINS},
     **sources.COUNTRIES,
 }
 
 CITY_STATES = {"singapore", "hong kong", "luxembourg"}
-NO_CITY = {"north rhine-westphalia", "nordrhein-westfalen", "nw", "germany", "deutschland", "de"} | {
-    name.strip() for country in Country for name in country.value[0].split(",")
-} - CITY_STATES
+NO_CITY = {"north rhine-westphalia", "nordrhein-westfalen", "nw", "germany", "deutschland", "de", "worldwide"} | ({
+    str(getattr(name, "value", name)).lower() for name in (*Country, *INDEED_COUNTRIES.values(), *country_aliases)
+} - CITY_STATES)
 INTERVALS = {"yearly": "year", "monthly": "month", "weekly": "week", "daily": "day", "hourly": "hour"}
 
 
@@ -188,11 +186,14 @@ def search(site, term, location, hours_old, inside=None):
         distance=round(location["radius_km"] / 1.609),
         results_wanted=RESULTS_PER_SEARCH,
         hours_old=hours_old,
-        country_indeed=country.value[0].split(",")[0] if country else "worldwide",
+        country_indeed=country,
         fetch_description=(site == "glassdoor"),
         description_format="markdown",
         verbose=0,
     )
+    error = df.attrs.get("errors", {}).get(site)
+    if error:
+        raise RuntimeError(error)
     return df.astype(object).where(df.notna(), None).to_dict("records")
 
 
@@ -273,9 +274,12 @@ def scrape(old, settings, sites, hours_old, now, progress=no_progress, places=PL
 def linkedin_loader():
     try:
         from jobspy.linkedin import LinkedIn
+        from jobspy.linkedin.constant import headers
         from jobspy.model import ScraperInput, Site
+        from jobspy.util import RequestsRotating, create_session
         scraper = LinkedIn()
-        scraper.scraper_input = ScraperInput(site_type=[Site.LINKEDIN])
+        scraper.scraper_input = ScraperInput(site_name=[Site.LINKEDIN])
+        scraper.session = create_session(RequestsRotating(clear_cookies=True), scraper.scraper_input, headers)
     except Exception as exc:
         print(f"Skipping LinkedIn descriptions: {exc}")
         return None
@@ -287,7 +291,7 @@ def linkedin_loader():
         return {
             "description": details.get("description"),
             "job_level": details.get("job_level"),
-            "job_type": kinds[0].value[0] if kinds else None,
+            "job_type": kinds[0].value if kinds else None,
         }
 
     return load
