@@ -27,6 +27,8 @@ HOURS_OLD = 168
 MAX_DETAILS = 200
 
 PORT = 8765
+LOCAL_MODEL = "qwen3.5:9b"
+LOCAL_CONTEXT = 65536
 
 ROOT = Path(__file__).parent
 OUTPUT_DIR = ROOT / "output"
@@ -420,6 +422,86 @@ def start_scrape(args):
     threading.Thread(target=work, daemon=True).start()
 
 
+EVAL = {"running": False, "current": None, "started": 0.0, "queue": [], "failed": {}}
+EVAL_LOCK = threading.Lock()
+
+
+def career_log(text):
+    print(f"[career-ops] {text}", flush=True)
+
+
+def queue_evaluation(root, ids):
+    with EVAL_LOCK:
+        for job_id in ids:
+            EVAL["failed"].pop(job_id, None)
+            if job_id != EVAL["current"] and job_id not in EVAL["queue"]:
+                EVAL["queue"].append(job_id)
+        if EVAL["running"] or not EVAL["queue"]:
+            return
+        EVAL["running"] = True
+    threading.Thread(target=evaluate_queue, args=(root,), daemon=True).start()
+
+
+def evaluate_queue(root):
+    while True:
+        with EVAL_LOCK:
+            if not EVAL["queue"]:
+                EVAL.update(running=False, current=None)
+                return
+            job_id = EVAL["queue"].pop(0)
+            EVAL.update(current=job_id, started=time.time())
+        try:
+            line = career_ops.waiting(root).get(job_id)
+            if line is None:
+                continue
+            career_log(f"evaluating {career_ops.label(line)} with {LOCAL_MODEL}")
+            result = career_ops.evaluate_line(root, line, LOCAL_MODEL, LOCAL_CONTEXT)
+        except Exception as exc:
+            result = {"status": "failed", "error": str(exc) or type(exc).__name__}
+        if result["status"] == "done":
+            career_log(f"{result['score']}/5 in {result['minutes']:.0f} min → {result['report']}")
+            try:
+                career_ops.merge_tracker(root, career_log)
+            except Exception as exc:
+                career_log(f"The tracker could not be updated: {exc}")
+        else:
+            career_log(f"evaluation failed: {result['error']}")
+            with EVAL_LOCK:
+                EVAL["failed"][job_id] = result["error"]
+
+
+def career_ops_state(root, **extra):
+    if not career_ops.is_ready(root):
+        return {"ready": False, "sent": [], "results": {}, "waiting": [], "evaluation": None, **extra}
+    with EVAL_LOCK:
+        evaluation = {
+            "model": LOCAL_MODEL,
+            "running": EVAL["running"],
+            "current": EVAL["current"],
+            "elapsed": round(time.time() - EVAL["started"]) if EVAL["current"] else 0,
+            "queue": list(EVAL["queue"]),
+            "failed": dict(EVAL["failed"]),
+        }
+    evaluation["problems"] = [] if evaluation["running"] else career_ops.local_problems(root, LOCAL_MODEL)
+    return {
+        "ready": True,
+        "sent": sorted(career_ops.sent_ids(root)),
+        "results": career_ops.results(root),
+        "waiting": sorted(career_ops.waiting(root)),
+        "evaluation": evaluation,
+        **extra,
+    }
+
+
+def resume_evaluation(root):
+    if not career_ops.is_ready(root):
+        return
+    waiting = list(career_ops.waiting(root))
+    if waiting and not career_ops.local_problems(root, LOCAL_MODEL):
+        career_log(f"{len(waiting)} sent {'job is' if len(waiting) == 1 else 'jobs are'} still waiting and will be evaluated now")
+        queue_evaluation(root, waiting)
+
+
 class Handler(BaseHTTPRequestHandler):
     args = None
     career_ops_dir = CAREER_OPS_DIR
@@ -465,6 +547,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(STATE)
         if url.path == "/api/career-ops":
             return self.reply_career_ops()
+        if url.path == "/api/career-ops/report":
+            return self.reply_report(parse_qs(url.query))
         if url.path == "/api/settings":
             return self.reply_settings()
         if url.path == "/api/places":
@@ -481,6 +565,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         if self.path == "/api/career-ops":
             return self.send_to_career_ops()
+        if self.path == "/api/career-ops/evaluate":
+            return self.evaluate_sent()
         if self.path == "/api/settings":
             return self.save_settings()
         if self.path != "/api/scrape":
@@ -538,22 +624,40 @@ class Handler(BaseHTTPRequestHandler):
         self.reply_json({"place": found})
 
     def reply_career_ops(self, **result):
-        root = self.career_ops_dir
-        ready = career_ops.is_ready(root)
-        self.reply_json({"ready": ready, "sent": sorted(career_ops.sent_ids(root)) if ready else [], **result})
+        self.reply_json(career_ops_state(self.career_ops_dir, **result))
 
     def send_to_career_ops(self):
         data = self.read_json()
         jobs = data.get("jobs") if isinstance(data, dict) else None
         if not isinstance(jobs, list):
             return self.send_error(400)
-        new, error = [], None
-        if career_ops.is_ready(self.career_ops_dir):
+        root, new, error = self.career_ops_dir, [], None
+        if career_ops.is_ready(root):
             try:
-                new = career_ops.send(self.career_ops_dir, jobs, datetime.now().date().isoformat())
+                new = career_ops.send(root, jobs, datetime.now().date().isoformat())
             except OSError as exc:
                 error = str(exc) or type(exc).__name__
+            if new and not career_ops.local_problems(root, LOCAL_MODEL):
+                queue_evaluation(root, new)
         self.reply_career_ops(new=new, error=error)
+
+    def evaluate_sent(self):
+        data = self.read_json()
+        ids = data.get("ids") if isinstance(data, dict) else None
+        if not isinstance(ids, list):
+            return self.send_error(400)
+        root = self.career_ops_dir
+        if career_ops.is_ready(root) and not career_ops.local_problems(root, LOCAL_MODEL):
+            waiting = career_ops.waiting(root)
+            queue_evaluation(root, [job_id for job_id in ids if job_id in waiting])
+        self.reply_career_ops()
+
+    def reply_report(self, query):
+        job_id = (query.get("id") or [""])[0]
+        text = career_ops.report_text(self.career_ops_dir, job_id) if career_ops.ID_RE.fullmatch(job_id) else None
+        if text is None:
+            return self.send_error(404)
+        self.reply_json({"report": text})
 
     def log_message(self, *args):
         pass
@@ -579,12 +683,29 @@ def serve(args):
     if generated:
         save(db, generated, settings)
     print(f"Viewer: {url}  (Ctrl+C to quit)", flush=True)
+    resume_evaluation(Handler.career_ops_dir)
     if not args.no_open:
         webbrowser.open(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("Beendet.")
+
+
+def evaluate_inbox(model):
+    if not career_ops.is_ready(CAREER_OPS_DIR):
+        print(f"There is no career-ops in {CAREER_OPS_DIR}.")
+        sys.exit(1)
+    problems = career_ops.local_problems(CAREER_OPS_DIR, model)
+    if problems:
+        print("\n".join(problems))
+        sys.exit(1)
+    try:
+        _, failed, _ = career_ops.evaluate(CAREER_OPS_DIR, model, LOCAL_CONTEXT, lambda text: print(text, flush=True))
+    except KeyboardInterrupt:
+        print("Stopped. Jobs that were not evaluated stay in the inbox.")
+        sys.exit(130)
+    sys.exit(1 if failed else 0)
 
 
 def main():
@@ -596,8 +717,12 @@ def main():
     p.add_argument("--fast", action="store_true", help="do not load job descriptions after the search")
     p.add_argument("--csv", action="store_true", help="with --scrape: also write output/jobs.csv")
     p.add_argument("--no-open", action="store_true", help="do not open the browser")
+    p.add_argument("--evaluate", action="store_true", help="evaluate the jobs in the career-ops inbox with a local model")
+    p.add_argument("--model", default=LOCAL_MODEL, help=f"with --evaluate: Ollama model to use, default {LOCAL_MODEL}")
     args = p.parse_args()
 
+    if args.evaluate:
+        return evaluate_inbox(args.model)
     if not args.scrape:
         return serve(args)
 

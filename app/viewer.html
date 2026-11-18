@@ -172,6 +172,12 @@ kbd {
 }
 .tag.new { border-color: transparent; background: var(--accent); color: var(--on-accent); font-weight: 600; }
 .tag.done { border-color: transparent; background: var(--ok); color: var(--panel); font-weight: 600; }
+.tag.score { border-color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
+.tag.score.good { border-color: transparent; background: var(--ok); color: var(--panel); }
+.tag.busy { border-style: dashed; }
+.tag.fail { border-color: var(--error); color: var(--error); }
+#eval-status { height: 34px; font-size: 12.5px; }
+#eval-status[hidden] { display: none; }
 .more { display: block; width: calc(100% - 28px); margin: 14px; }
 .empty { padding: 48px 24px; color: var(--muted); text-align: center; }
 .empty strong { display: block; margin-bottom: 6px; color: var(--text); font-size: 15px; }
@@ -211,6 +217,26 @@ code { padding: 1px 5px; border-radius: 4px; background: var(--hover); font: 12.
 .desc li { margin-bottom: 3px; }
 .desc a { color: var(--accent); }
 .desc hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
+.desc blockquote { margin: 0 0 12px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--muted); }
+.desc pre { margin: 0 0 12px; padding: 10px 12px; overflow-x: auto; border-radius: 8px; background: var(--hover); font: 12.5px/1.5 ui-monospace, Consolas, monospace; }
+.desc pre code { padding: 0; background: none; }
+.table-wrap { margin: 0 0 14px; overflow-x: auto; }
+.desc table { border-collapse: collapse; font-size: 13px; line-height: 1.45; }
+.desc th, .desc td { padding: 5px 8px; border: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: break-word; }
+.desc th { background: var(--hover); font-weight: 600; }
+.eval { margin: 0 0 22px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+.eval-head { display: flex; align-items: center; gap: 14px; }
+.eval-score { font-size: 30px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+.eval-score small { color: var(--muted); font-size: 15px; font-weight: 500; }
+.eval-score.good { color: var(--ok); }
+.eval-title { display: block; font-weight: 600; }
+.eval-meta { display: block; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.eval-note { margin: 8px 0 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.eval-note.error { color: var(--error); }
+.eval .btn { margin-top: 10px; }
+.eval details { margin-top: 12px; }
+.eval summary { color: var(--accent); font-weight: 600; cursor: pointer; }
+.desc.report { margin-top: 12px; font-size: 14px; }
 .scrim { display: none; }
 
 #search-settings {
@@ -317,7 +343,9 @@ code { padding: 1px 5px; border-radius: 4px; background: var(--hover); font: 12.
     <option value="date">Newest first</option>
     <option value="company">Company A–Z</option>
     <option value="title">Title A–Z</option>
+    <option value="score">Best score first</option>
   </select>
+  <button id="eval-status" class="btn" type="button" title="Show the job being evaluated" hidden></button>
   <button id="settings" class="btn" type="button">Search settings</button>
   <button id="scrape" class="btn primary" type="button">Scrape now</button>
   <div id="progress" hidden>
@@ -370,7 +398,11 @@ function saveMarks() {
   write('jobs-marks-v1', marks);
 }
 const snapshot = ({ _date, _hay, _sites, ...job }) => job;
-let careerOps = { ready: false, sent: new Set() };
+let careerOps = { ready: false, sent: new Set(), waiting: new Set(), results: {}, evaluation: null };
+const scoreOf = (j) => {
+  const score = parseFloat((careerOps.results[j.id] || {}).score);
+  return Number.isFinite(score) ? score : -1;
+};
 
 const jobs = DATA.jobs.slice();
 const known = new Set(jobs.map((j) => j.id));
@@ -419,6 +451,7 @@ const sorters = {
   date: (a, b) => b._date.localeCompare(a._date) || (b.first_seen || '').localeCompare(a.first_seen || '') || a.title.localeCompare(b.title),
   company: (a, b) => a.company.localeCompare(b.company) || a.title.localeCompare(b.title),
   title: (a, b) => a.title.localeCompare(b.title) || a.company.localeCompare(b.company),
+  score: (a, b) => scoreOf(b) - scoreOf(a) || sorters.date(a, b),
 };
 
 function relDate(d) {
@@ -434,6 +467,7 @@ function md(src) {
   const held = [];
   const inline = (s) => esc(s.replace(/\\([^a-zA-Z0-9\s])/g, (_, c) => `\u0001${held.push(c) - 1}\u0001`))
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
     .replace(/__(.+?)__/g, '<strong>$1</strong>')
     .replace(/(^|[^\w*])\*([^\s*][^*]*?)\*(?!\w)/g, '$1<em>$2</em>')
@@ -443,26 +477,110 @@ function md(src) {
   const out = [];
   let para = [];
   let list = null;
+  let table = null;
+  let code = null;
   const flushPara = () => { if (para.length) { out.push(`<p>${para.join('<br>')}</p>`); para = []; } };
   const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  const cellsOf = (row) => row.replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim());
+  const flushTable = () => {
+    if (!table) return;
+    const head = table.length > 1 && /^[\s|:-]+$/.test(table[1]) && table[1].includes('-');
+    const rows = (head ? table.slice(2) : table).map((r) => `<tr>${cellsOf(r).map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`);
+    const th = head ? `<thead><tr>${cellsOf(table[0]).map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead>` : '';
+    out.push(`<div class="table-wrap"><table>${th}<tbody>${rows.join('')}</tbody></table></div>`);
+    table = null;
+  };
+  const block = () => { flushPara(); closeList(); flushTable(); };
   const item = (type, text) => {
     flushPara();
+    flushTable();
     if (list !== type) { closeList(); out.push(`<${type}>`); list = type; }
     out.push(`<li>${inline(text)}</li>`);
   };
   for (const raw of String(src).split(/\r?\n/)) {
     const line = raw.trim();
     let m;
+    if (code) {
+      if (line.startsWith('```')) { out.push(`<pre><code>${esc(code.join('\n'))}</code></pre>`); code = null; }
+      else code.push(raw);
+      continue;
+    }
+    if (line.startsWith('```')) { block(); code = []; continue; }
+    if (line.startsWith('|')) { flushPara(); closeList(); (table = table || []).push(line); continue; }
+    flushTable();
     if (!line) flushPara();
+    else if ((m = line.match(/^>\s?(.*)$/))) { flushPara(); closeList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); }
     else if ((m = line.match(/^#{1,6}\s+(.*?)\s*#*$/))) { flushPara(); closeList(); out.push(`<h4>${inline(m[1])}</h4>`); }
     else if (/^([-*_])(\s*\1){2,}$/.test(line)) { flushPara(); closeList(); out.push('<hr>'); }
     else if ((m = line.match(/^[-*+•·]\s+(.*)$/))) item('ul', m[1]);
     else if ((m = line.match(/^\d{1,2}[.)]\s+(.*)$/))) item('ol', m[1]);
     else { closeList(); para.push(inline(line)); }
   }
-  flushPara();
-  closeList();
+  if (code) out.push(`<pre><code>${esc(code.join('\n'))}</code></pre>`);
+  block();
   return out.join('');
+}
+
+function evalOf(j) {
+  const ev = careerOps.evaluation || {};
+  const queue = ev.queue || [];
+  if (ev.current === j.id) return { kind: 'running' };
+  if (queue.includes(j.id)) return { kind: 'queued', ahead: queue.indexOf(j.id) + (ev.current ? 1 : 0) };
+  if (careerOps.results[j.id]) return { kind: 'done', ...careerOps.results[j.id] };
+  if ((ev.failed || {})[j.id]) return { kind: 'failed', error: ev.failed[j.id] };
+  if (careerOps.waiting.has(j.id)) return { kind: 'waiting' };
+  if (careerOps.sent.has(j.id)) return { kind: 'sent' };
+  return null;
+}
+
+const minutes = (seconds) => (seconds < 60 ? 'less than a minute' : `${Math.floor(seconds / 60)} min`);
+
+function evalTag(j) {
+  const e = evalOf(j);
+  if (!e) return '';
+  if (e.kind === 'done' && e.score) return `<span class="tag score${Number(e.score) >= 4 ? ' good' : ''}" title="career-ops score">${esc(e.score)}/5</span>`;
+  if (e.kind === 'running') return '<span class="tag busy">Evaluating …</span>';
+  if (e.kind === 'queued') return '<span class="tag busy">Queued</span>';
+  if (e.kind === 'failed') return '<span class="tag fail">Evaluation failed</span>';
+  return '<span class="tag">career-ops</span>';
+}
+
+function evalCard(j) {
+  const e = evalOf(j);
+  if (!e) return '';
+  const ev = careerOps.evaluation || {};
+  const model = esc(ev.model || 'the local model');
+  const card = (title, body) => `<section class="eval"><span class="eval-title">${title}</span>${body}</section>`;
+  const button = (text) => `<button type="button" class="btn" data-act="evaluate">${text}</button>`;
+  if (e.kind === 'done') {
+    const score = Number(e.score);
+    const meta = [e.archetype, e.legitimacy && `Legitimacy: ${e.legitimacy}`, e.date && `evaluated ${relDate(e.date)}`, e.tool]
+      .filter(Boolean).map(esc).join(' · ');
+    return `<section class="eval">
+      <div class="eval-head">
+        <span class="eval-score${score >= 4 ? ' good' : ''}">${e.score ? esc(e.score) : '–'}<small>/5</small></span>
+        <span><span class="eval-title">career-ops evaluation</span><span class="eval-meta">${meta}</span></span>
+      </div>
+      ${e.score && score < 4 ? '<p class="eval-note">Below 4.0 career-ops advises against applying.</p>' : ''}
+      <details data-report="${esc(j.id)}"><summary>Full report</summary><div class="desc report"><p class="eval-note">Loading …</p></div></details>
+    </section>`;
+  }
+  if (e.kind === 'running') {
+    return card(`Evaluating with ${model} …`, `<p class="eval-note"><span id="eval-elapsed">${minutes(ev.elapsed || 0)}</span> so far. A job takes several minutes.</p>`);
+  }
+  if (e.kind === 'queued') {
+    return card('Queued for evaluation', `<p class="eval-note">${e.ahead} ${e.ahead === 1 ? 'job' : 'jobs'} ahead, evaluated one after the other with ${model}.</p>`);
+  }
+  if (e.kind === 'failed') {
+    return card('Evaluation failed', `<p class="eval-note error">${esc(e.error)}</p>${button('Try again')}`);
+  }
+  if (e.kind === 'waiting') {
+    const problem = (ev.problems || [])[0];
+    return card('Not evaluated yet', (problem
+      ? `<p class="eval-note error">Local evaluation is not set up: ${esc(problem)}</p>`
+      : '<p class="eval-note">The job waits in the career-ops inbox.</p>') + button('Evaluate now'));
+  }
+  return card('In career-ops', '<p class="eval-note">No evaluation report was found for this job.</p>');
 }
 
 function itemHtml(j) {
@@ -472,7 +590,7 @@ function itemHtml(j) {
     `<span>${esc([relDate(j._date), ...j._sites.map((s) => SITES[s] || s)].filter(Boolean).join(' · '))}</span>`,
     j.first_seen === DATA.generated && !m.seen ? '<span class="tag new">New</span>' : '',
     m.s === 'applied' ? '<span class="tag done">Applied</span>' : '',
-    careerOps.sent.has(j.id) ? '<span class="tag">career-ops</span>' : '',
+    evalTag(j),
     gone(j) ? '<span class="tag">No longer listed</span>' : '',
     j.is_remote ? '<span class="tag">Remote</span>' : '',
     j.salary ? `<span class="tag">${esc(j.salary)}</span>` : '',
@@ -552,6 +670,7 @@ function renderDetail() {
   const el = $('#detail');
   if (!j) {
     el.innerHTML = '<div class="empty"><strong>No job selected</strong>Pick an entry on the left.</div>';
+    delete el.dataset.job;
     return;
   }
   const s = status(j);
@@ -582,9 +701,11 @@ function renderDetail() {
       ${toggle('hidden', 'Unhide', 'Hide')}
       <button type="button" class="btn" data-act="send" aria-pressed="${sent}"${sent ? ' disabled' : ''}>${sent ? '✓ Sent to career-ops' : 'Send to career-ops'}</button>
     </div>
+    ${evalCard(j)}
     <div class="desc">${j.description ? md(j.description) : '<p class="empty">No description was loaded for this job. “Open posting” leads to the original page.</p>'}</div>
   </div>`;
-  el.scrollTop = 0;
+  if (el.dataset.job !== j.id) el.scrollTop = 0;
+  el.dataset.job = j.id;
 }
 
 function update() {
@@ -644,7 +765,15 @@ $('#detail').addEventListener('click', (e) => {
   const act = e.target.closest('[data-act]');
   if (!act) return;
   if (act.dataset.act === 'send') sendSelected();
+  else if (act.dataset.act === 'evaluate') evaluateJobs([selected]);
   else setStatus(act.dataset.act);
+});
+$('#detail').addEventListener('toggle', (e) => {
+  if (e.target.matches && e.target.matches('details[data-report]') && e.target.open) loadReport(e.target);
+}, true);
+$('#eval-status').addEventListener('click', () => {
+  const ev = careerOps.evaluation;
+  if (ev && ev.current && byId.has(ev.current)) select(ev.current, true);
 });
 $('#count').addEventListener('click', (e) => {
   if (e.target.closest('#send-all')) sendJobs(visible.filter((j) => !careerOps.sent.has(j.id)));
@@ -765,10 +894,60 @@ $('#settings').addEventListener('click', () => {
 $('#pdone').addEventListener('click', () => location.reload());
 if (SERVED) pollStatus();
 
+let careerPoll = null;
+const listKey = () => JSON.stringify([[...careerOps.sent], careerOps.results, [...careerOps.waiting],
+  ...['current', 'queue', 'failed', 'problems'].map((key) => (careerOps.evaluation || {})[key])]);
+const detailKey = () => JSON.stringify([selected, byId.has(selected) && evalOf(byId.get(selected)), (careerOps.evaluation || {}).problems]);
+
 function setCareerOps(state) {
-  careerOps = { ready: state.ready, sent: new Set(state.sent) };
-  renderList();
-  renderDetail();
+  const before = [listKey(), detailKey()];
+  careerOps = {
+    ready: state.ready,
+    sent: new Set(state.sent || []),
+    waiting: new Set(state.waiting || []),
+    results: state.results || {},
+    evaluation: state.evaluation || null,
+  };
+  if (listKey() !== before[0]) renderList();
+  if (detailKey() !== before[1]) renderDetail();
+  const ev = careerOps.evaluation;
+  const elapsed = document.getElementById('eval-elapsed');
+  if (elapsed && ev) elapsed.textContent = minutes(ev.elapsed || 0);
+  const pill = $('#eval-status');
+  pill.hidden = !(ev && ev.current);
+  if (ev && ev.current) pill.textContent = `Evaluating · ${minutes(ev.elapsed || 0)}${ev.queue.length ? ` · ${ev.queue.length} queued` : ''}`;
+  clearTimeout(careerPoll);
+  if (ev && ev.running) careerPoll = setTimeout(loadCareerOps, 4000);
+}
+
+async function loadReport(box) {
+  if (box.dataset.loaded) return;
+  box.dataset.loaded = '1';
+  const target = box.querySelector('.report');
+  try {
+    const res = await fetch(`/api/career-ops/report?id=${encodeURIComponent(box.dataset.report)}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(res.status);
+    target.innerHTML = md((await res.json()).report);
+  } catch {
+    delete box.dataset.loaded;
+    target.innerHTML = '<p class="eval-note error">The report could not be loaded. Is scraper.py still running?</p>';
+  }
+}
+
+async function evaluateJobs(ids) {
+  if (!SERVED) { showProgress(0, NO_SERVER, 'note'); return; }
+  let state;
+  try {
+    const res = await fetch('/api/career-ops/evaluate', { method: 'POST', body: JSON.stringify({ ids }) });
+    if (!res.ok) throw new Error(res.status);
+    state = await res.json();
+  } catch {
+    showProgress(0, 'The evaluation could not be started. Please restart scraper.py.', 'note');
+    return;
+  }
+  setCareerOps(state);
+  const problem = ((state.evaluation || {}).problems || [])[0];
+  if (problem) showProgress(0, `Local evaluation is not set up: ${problem}`, 'note');
 }
 
 async function sendJobs(list) {
@@ -784,9 +963,13 @@ async function sendJobs(list) {
     return;
   }
   setCareerOps(state);
+  const sentText = `Sent ${state.new.length} ${state.new.length === 1 ? 'job' : 'jobs'} to career-ops.`;
+  const problem = ((state.evaluation || {}).problems || [])[0];
   if (!state.ready) showProgress(0, 'career-ops was not found. The “career-ops” folder must sit next to scraper.py.', 'note');
   else if (state.error) showProgress(0, `Sending failed: ${state.error}`, 'note');
-  else showProgress(0, `Sent ${state.new.length} ${state.new.length === 1 ? 'job' : 'jobs'} to career-ops. Evaluate them there with “/career-ops pipeline”.`, 'note');
+  else if (!state.new.length) showProgress(0, 'These jobs are already in career-ops.', 'note');
+  else if (problem) showProgress(0, `${sentText} They are not evaluated automatically, because local evaluation is not set up: ${problem}`, 'note');
+  else showProgress(0, `${sentText} ${state.new.length === 1 ? 'It is' : 'They are'} evaluated now with ${state.evaluation.model}, one after the other; each takes several minutes. The score appears in the list.`, 'note');
 }
 
 function sendSelected() {
@@ -797,7 +980,9 @@ function sendSelected() {
 async function loadCareerOps() {
   try {
     setCareerOps(await (await fetch('/api/career-ops', { cache: 'no-store' })).json());
-  } catch {}
+  } catch {
+    $('#eval-status').hidden = true;
+  }
 }
 
 saveMarks();

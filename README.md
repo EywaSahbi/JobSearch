@@ -11,7 +11,7 @@ This file is the only documentation of the project, including the bundled `app/c
 1. **Choose:** In the viewer, “Search settings” sets the places (pins with a radius on a map), the search terms, the title filter and the sources.
 2. **Collect:** `app/scraper.py` queries the job boards for every search term and place, then the career sites of the companies it has come across, and replaces the previous results with what it finds.
 3. **Review:** `app/viewer.html` lists the jobs with filters, a search box and keyboard shortcuts.
-4. **Evaluate:** One click sends a job and its description to the career-ops inbox, where it is scored against your CV.
+4. **Evaluate:** One click sends a job and its description to the career-ops inbox. A local model on your machine scores it against your CV right away, and the viewer shows the score and the report. An AI command-line tool can evaluate the inbox as well.
 
 ## Getting started
 
@@ -37,6 +37,8 @@ The viewer opens at `http://127.0.0.1:8765`. Before the first run, open “Searc
 | `--sites indeed linkedin` | query only these sources instead of those chosen in the search settings, see [Sources](#sources) for the names |
 | `--csv` | with `--scrape`: also write `app/output/jobs.csv` |
 | `--no-open` | do not open the browser |
+| `python jobsearch.py --evaluate` | evaluate the jobs in the career-ops inbox with a local model, see [Evaluating with a local model](#evaluating-with-a-local-model) |
+| `--model qwen3:8b` | with `--evaluate`: use this Ollama model instead of `LOCAL_MODEL` |
 
 ## Project layout
 
@@ -52,7 +54,7 @@ The top level holds only this README, `jobsearch.py` to start the program and `.
 | `app/places.py` | place lookup with OpenStreetMap and the distance check |
 | `app/sources.py` | sources that do not go through JobSpy |
 | `app/companies.py` | company career sites: recognizing them, remembering them and reading their jobs |
-| `app/career_ops.py` | sends jobs to career-ops |
+| `app/career_ops.py` | sends jobs to career-ops and has a local model evaluate them |
 | `app/vendor/leaflet/` | the map library, see [Third-party code](#third-party-code) |
 | `app/settings.json` | your search settings, written on the first save, not in Git |
 | `app/output/jobs.json` | all collected jobs, not in Git |
@@ -105,6 +107,8 @@ The remaining settings are constants at the top of `app/scraper.py`.
 | `MAX_DETAILS` | maximum number of descriptions loaded per source and run |
 | `PORT` | port of the local server |
 | `CAREER_OPS_DIR` | folder that contains career-ops |
+| `LOCAL_MODEL` | Ollama model for `--evaluate` |
+| `LOCAL_CONTEXT` | context window of that model for `--evaluate`, in tokens |
 
 ### Title filter
 
@@ -190,8 +194,10 @@ Many jobs are posted on a company's own career site first, and some never reach 
 | `GET /output/jobs.js` | data for the viewer |
 | `GET /api/status` | progress of the running scrape |
 | `POST /api/scrape` | start a run |
-| `GET /api/career-ops` | whether career-ops was found and which jobs were already sent |
-| `POST /api/career-ops` | send jobs to career-ops |
+| `GET /api/career-ops` | whether career-ops was found, which jobs were sent, their evaluations and the state of the local evaluation |
+| `POST /api/career-ops` | send jobs to career-ops and queue them for the local evaluation |
+| `POST /api/career-ops/evaluate` | queue sent jobs that are still waiting in the inbox |
+| `GET /api/career-ops/report?id=…` | the evaluation report of a job |
 | `GET /api/settings` | the search settings, the sources and the countries each source covers |
 | `POST /api/settings` | check and save the search settings |
 | `GET /api/places?q=…` | towns matching a name |
@@ -207,6 +213,8 @@ Many jobs are posted on a company's own career site first, and some never reach 
 - Views: Open, New in last run, Saved, Applied, Hidden
 - Filters by city, search term, source, posting date and remote
 - Search in title, company and description
+- Sorting by date, company, title or career-ops score
+- The career-ops evaluation of each sent job, see [Evaluation in the viewer](#evaluation-in-the-viewer)
 - Light or dark colors, depending on the system setting
 
 | Key | Effect |
@@ -252,9 +260,28 @@ career-ops then reads the description locally and does not have to fetch the pos
 - **No half-written files:** Each file is written next to its target and then moved into place. If writing the inbox fails, the files just created are deleted again; otherwise a job would count as sent without being in the inbox.
 - **Missing folder:** If there is no career-ops in `CAREER_OPS_DIR`, nothing is sent and the viewer shows a notice.
 
+### Evaluation in the viewer
+
+When local evaluation is set up, see [Evaluating with a local model](#evaluating-with-a-local-model), the server evaluates every job sent from the viewer right away, one after the other, and the viewer shows the result.
+
+| Tag in the list | Meaning |
+|---|---|
+| `Queued` | waits for the jobs ahead of it |
+| `Evaluating …` | the model is writing the report |
+| `3.8/5` | the career-ops score, green from 4.0, below which career-ops advises against applying |
+| `Evaluation failed` | the evaluation did not finish; the job stays in the inbox |
+| `career-ops` | sent, but not evaluated |
+
+- **Detail view:** Above the description a box shows the score, the archetype, the legitimacy rating, the date and the model. “Full report” opens the whole report from `reports/`. A failed job shows the error and “Try again”; a job not evaluated yet shows “Evaluate now”, or why local evaluation is not set up.
+- **Progress:** While a job is evaluated, a button next to “Search settings” shows for how long and how many jobs are queued; a click selects the job being evaluated. Until the queue is empty, the viewer asks the server for news every 4 seconds.
+- **Order:** “Best score first” in the sort menu puts the evaluated jobs at the top.
+- **Server stopped:** The queue lives in the server, and `Ctrl+C` in its terminal also stops a running evaluation. Jobs sent but not evaluated stay in the inbox, and the next start of the viewer evaluates them.
+- **Other evaluations:** The score is read from the inbox and the report, so an evaluation by an AI command-line tool shows up as well if it moves the job to “Processed” in career-ops' format `- [x] #<report> | local:jds/<file> | …`.
+- **Without local evaluation:** If Ollama is not running, the model is not installed, or `cv.md` or `config/profile.yml` is missing, jobs are only sent, and the note after sending names what is missing.
+
 ## Using career-ops
 
-career-ops has no user interface of its own. You open Claude Code (or a similar AI command-line tool) in the `app/career-ops/` folder, and it follows the instructions and runs the scripts there. It never submits an application; it prepares it, and you send it yourself.
+career-ops has no user interface of its own. You open Claude Code (or a similar AI command-line tool) in the `app/career-ops/` folder, and it follows the instructions and runs the scripts there. It never submits an application; it prepares it, and you send it yourself. The inbox can also be evaluated by a model running on your own machine, see [Evaluating with a local model](#evaluating-with-a-local-model).
 
 ### Setup
 
@@ -301,6 +328,37 @@ In Claude Code, in the `app/career-ops/` folder:
 | `/career-ops scan` | run the built-in scanner over the companies in `portals.yml` |
 
 `/career-ops` on its own shows the full menu. A plain sentence works as well, for example “Evaluate the jobs in the pipeline”.
+
+### Evaluating with a local model
+
+A language model on your own machine can evaluate the jobs in the inbox. No AI command-line tool and no account are needed, and your CV and the jobs never leave the machine. The viewer does this by itself for every job it sends, see [Evaluation in the viewer](#evaluation-in-the-viewer); `python jobsearch.py --evaluate` evaluates every job in the inbox in the terminal, links included.
+
+Once, besides the setup above (`npm install`, `cv.md`, `config/profile.yml`):
+
+```
+brew install ollama
+brew services start ollama
+ollama pull qwen3.5:9b
+```
+
+`qwen3.5:9b` needs Ollama 0.22 or newer; `brew upgrade ollama` updates an older one.
+
+A run takes the jobs in the “Pending” section of `app/career-ops/data/pipeline.md` one after the other:
+
+1. **Description:** For a job sent from JobSearch it is the file in `jds/`. For a link it is loaded from the public interface of Greenhouse, Lever, Ashby or Workday with career-ops' `fetch-jd.mjs`.
+2. **Evaluation:** career-ops' own evaluator `ollama-eval.mjs` gives the model the same instructions an AI command-line tool follows (`modes/_shared.md`, `modes/oferta.md`) together with your CV and profile. It writes the report to `reports/` and a tracker row to `batch/tracker-additions/`.
+3. **Inbox:** The job moves from “Pending” to “Processed” as `- [x] #<report> | <entry> | <company> | <title> | <score>/5 | PDF ❌`.
+
+At the end, career-ops' `merge-tracker.mjs` adds the new rows to `data/applications.md`, which is created first if it is missing.
+
+- **Model:** `LOCAL_MODEL` in `app/scraper.py`, `qwen3.5:9b` by default; `--model` picks another one for a single run in the terminal, the viewer always uses `LOCAL_MODEL`. On a Mac mini M4 with 24 GB it takes 7.7 GB including the 64k-token context window and runs entirely on the graphics processor. In tests on that machine `qwen3.5:27b` needed 23 GB with only a 16k context, ran partly on the CPU and wrote about 4 tokens per second, while `qwen3:4b` was fast but its evaluations were unreliable.
+- **Context window:** `LOCAL_CONTEXT` has to hold the instructions, your CV and profile, the description and the report. The instructions alone are about 35,000 tokens, most of it `modes/oferta.md`.
+- **Duration:** On the Mac mini M4 the first job of a run took 9 minutes, because the model reads all the instructions first. Every further job took about 5 minutes, because Ollama keeps the part of the input that stays the same. Ollama unloads the model after 5 idle minutes, so the next run starts slowly again.
+- **One at a time:** Do not run `--evaluate` while the viewer is evaluating; both would take the same jobs.
+- **Stopping:** `Ctrl+C` ends the run; jobs not evaluated yet stay in “Pending”. A job whose evaluation fails, for example because the model did not answer within 30 minutes (`EVAL_TIMEOUT` in `app/career_ops.py`), stays there as well and is tried again on the next run.
+- **Skipped entries:** Links whose description cannot be loaded this way, for example LinkedIn postings, stay in “Pending” for `/career-ops pipeline` in an AI command-line tool, which can open them in a browser.
+- **Limits:** The model has no web search and no browser. It estimates the salary (block D) from what it learned and checks the legitimacy of a posting (block G) from its text only. The evaluator always uses the English instructions in `modes/`, also when `language.modes_dir` points elsewhere; the language of the report follows `language.output` in `config/profile.yml`. No adapted CV or PDF is created; for that and for the other commands you still need an AI command-line tool.
+- **Recognizing these reports:** The report header says `**Tool:** Ollama (<model>)`, and the tracker note names the model too.
 
 ### Postings in other languages
 
