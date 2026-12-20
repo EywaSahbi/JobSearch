@@ -176,8 +176,25 @@ kbd {
 .tag.score.good { border-color: transparent; background: var(--ok); color: var(--panel); }
 .tag.busy { border-style: dashed; }
 .tag.fail { border-color: var(--error); color: var(--error); }
-#eval-status { height: 34px; font-size: 12.5px; }
-#eval-status[hidden] { display: none; }
+#eval-status, #apply-status { height: 34px; font-size: 12.5px; }
+#eval-status[hidden], #apply-status[hidden] { display: none; }
+#apply-status.attention { border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.apply-log { margin: 8px 0 0; padding: 0; list-style: none; color: var(--muted); font: 12px/1.6 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+.apply-q { margin: 14px 0 0; padding-top: 12px; border-top: 1px solid var(--line); }
+.apply-q .q-label { display: block; margin-bottom: 2px; font-weight: 600; overflow-wrap: anywhere; }
+.apply-q .q-note { display: block; margin-bottom: 6px; color: var(--muted); font-size: 12.5px; }
+.apply-q input[type=text], .apply-q input[type=date], .apply-q input[type=number], .apply-q select, .apply-q textarea {
+  width: 100%; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font: inherit;
+}
+.apply-q textarea { min-height: 170px; line-height: 1.5; resize: vertical; }
+.apply-q .q-count { display: block; color: var(--muted); font-size: 12px; text-align: right; }
+.apply-q .q-check { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--muted); font-size: 12.5px; }
+.apply-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.apply-buttons .btn { margin-top: 0; }
+.apply-summary { margin-top: 12px; border-collapse: collapse; font-size: 13px; }
+.apply-summary th, .apply-summary td { padding: 5px 8px; border: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: break-word; white-space: pre-wrap; }
+.apply-summary th { background: var(--hover); }
+.apply-summary .src { color: var(--muted); white-space: nowrap; }
 .more { display: block; width: calc(100% - 28px); margin: 14px; }
 .empty { padding: 48px 24px; color: var(--muted); text-align: center; }
 .empty strong { display: block; margin-bottom: 6px; color: var(--text); font-size: 15px; }
@@ -287,6 +304,9 @@ code { padding: 1px 5px; border-radius: 4px; background: var(--hover); font: 12.
 .ss-sub { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12.5px; }
 .ss-sources label { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
 .ss-sources input { margin: 0; accent-color: var(--accent); }
+.ss-sources .ss-sub { align-items: flex-start; gap: 4px; margin-top: 12px; color: var(--text); font-weight: 600; }
+.ss-sources .ss-sub small { color: var(--muted); font-size: 12px; font-weight: 400; }
+.ss-sources select { height: 32px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); }
 .ss-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); }
 .ss-msg { flex: 1 1 260px; margin: 0; color: var(--muted); font-size: 12.5px; }
 .ss-msg.error { color: var(--error); }
@@ -346,6 +366,7 @@ code { padding: 1px 5px; border-radius: 4px; background: var(--hover); font: 12.
     <option value="score">Best score first</option>
   </select>
   <button id="eval-status" class="btn" type="button" title="Show the job being evaluated" hidden></button>
+  <button id="apply-status" class="btn" type="button" title="Show the application the agent is working on" hidden></button>
   <button id="settings" class="btn" type="button">Search settings</button>
   <button id="scrape" class="btn primary" type="button">Scrape now</button>
   <div id="progress" hidden>
@@ -381,6 +402,8 @@ const localDate = (d) => d.toLocaleDateString('sv');
 const TODAY = localDate(new Date());
 
 const SITES = { indeed: 'Indeed', linkedin: 'LinkedIn', glassdoor: 'Glassdoor', arbeitsagentur: 'Arbeitsagentur', stepstone: 'StepStone', absolventa: 'Absolventa', companies: 'Company site' };
+const siteKey = (j, site) => (site === 'companies' && j.portal) || site;
+const siteName = (key) => SITES[key] || key;
 const TYPES = { fulltime: 'Full-time', parttime: 'Part-time', internship: 'Internship', contract: 'Contract', temporary: 'Temporary' };
 const TABS = [['open', 'Open'], ['new', 'New in last run'], ['saved', 'Saved'], ['applied', 'Applied'], ['hidden', 'Hidden']];
 const PAGE = 300;
@@ -397,7 +420,7 @@ function saveMarks() {
   for (const m of Object.values(marks)) if (m.job) delete m.job.description;
   write('jobs-marks-v1', marks);
 }
-const snapshot = ({ _date, _hay, _sites, ...job }) => job;
+const snapshot = ({ _date, _at, _hay, _sites, ...job }) => job;
 let careerOps = { ready: false, sent: new Set(), waiting: new Set(), results: {}, evaluation: null };
 const scoreOf = (j) => {
   const score = parseFloat((careerOps.results[j.id] || {}).score);
@@ -411,8 +434,9 @@ for (const [id, m] of Object.entries(marks)) {
 }
 for (const j of jobs) {
   j.terms = j.terms || [];
-  j._date = j.date_posted || (j.first_seen || '').slice(0, 10);
-  j._sites = Object.keys(j.links || {});
+  j._at = j.posted_at ? Date.parse(j.posted_at) : NaN;
+  j._date = Number.isFinite(j._at) ? localDate(new Date(j._at)) : j.date_posted || (j.first_seen || '').slice(0, 10);
+  j._sites = Object.keys(j.links || {}).map((site) => siteKey(j, site));
   j._hay = [j.title, j.company, j.location, j.description].join(' ').toLowerCase();
   const m = marks[j.id];
   if (m && m.job && known.has(j.id)) m.job = snapshot(j);
@@ -438,17 +462,24 @@ function inTab(j, tab) {
   if (tab === 'new') return s !== 'hidden' && s !== 'applied' && j.first_seen === DATA.generated;
   return s === tab;
 }
-function passes(j, skip, words, cutoff) {
+const timed = (j) => Number.isFinite(j._at);
+function ageLimit() {
+  if (!f.days) return null;
+  const at = Date.now() - f.days * 864e5;
+  return { at, date: localDate(new Date(at)) };
+}
+function passes(j, skip, words, age) {
   if (!words.every((w) => j._hay.includes(w))) return false;
   if (skip !== 'cities' && f.cities.length && !f.cities.includes(j.city)) return false;
   if (skip !== 'terms' && f.terms.length && !j.terms.some((t) => f.terms.includes(t))) return false;
   if (skip !== 'sites' && f.sites.length && !j._sites.some((s) => f.sites.includes(s))) return false;
-  if (cutoff && j._date < cutoff) return false;
+  if (age && (timed(j) ? j._at < age.at : j._date < age.date)) return false;
   if (f.remote && !j.is_remote) return false;
   return true;
 }
 const sorters = {
-  date: (a, b) => b._date.localeCompare(a._date) || (b.first_seen || '').localeCompare(a.first_seen || '') || a.title.localeCompare(b.title),
+  date: (a, b) => b._date.localeCompare(a._date) || (timed(b) ? b._at : 0) - (timed(a) ? a._at : 0)
+    || (b.first_seen || '').localeCompare(a.first_seen || '') || a.title.localeCompare(b.title),
   company: (a, b) => a.company.localeCompare(b.company) || a.title.localeCompare(b.title),
   title: (a, b) => a.title.localeCompare(b.title) || a.company.localeCompare(b.company),
   score: (a, b) => scoreOf(b) - scoreOf(a) || sorters.date(a, b),
@@ -461,6 +492,28 @@ function relDate(d) {
   if (days === 1) return 'yesterday';
   if (days < 14) return `${days} days ago`;
   return new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function ago(ms, long) {
+  const minutes = Math.max(1, Math.round((Date.now() - ms) / 6e4));
+  const hours = Math.floor(minutes / 60);
+  if (minutes < 60) return long ? `${minutes} ${minutes === 1 ? 'minute' : 'minutes'} ago` : `${minutes} min ago`;
+  if (hours < 24) return long ? `${hours} ${hours === 1 ? 'hour' : 'hours'} ago` : `${hours} h ago`;
+  return '';
+}
+const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+
+function postedShort(j) {
+  if (!timed(j)) return relDate(j._date);
+  const about = j.posted_approx ? '~' : '';
+  const recent = ago(j._at, false);
+  return recent ? about + recent : `${relDate(j._date)} ${about}${clock(j._at)}`;
+}
+
+function postedLong(j) {
+  if (!timed(j)) return relDate(j._date) && `Posted ${relDate(j._date)} · date only`;
+  const when = new Date(j._at).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return `Posted ${j.posted_approx ? 'about ' : ''}${when} (${ago(j._at, true) || relDate(j._date)})`;
 }
 
 function md(src) {
@@ -583,11 +636,72 @@ function evalCard(j) {
   return card('In career-ops', '<p class="eval-note">No evaluation report was found for this job.</p>');
 }
 
+let applyState = { session: null, problems: [] };
+const APPLY_ACTIVE = ['starting', 'working', 'input', 'waiting', 'review', 'check', 'handover'];
+const APPLY_TITLES = {
+  starting: 'Applying with the agent …', working: 'Applying with the agent …', input: 'The agent needs your answers',
+  waiting: 'Your turn in the browser window', handover: 'Over to you', review: 'Ready to send', check: 'Was the application sent?',
+  submitted: 'Application sent ✓', cancelled: 'Stopped', failed: 'The agent stopped',
+};
+
+function applyButton(j) {
+  const s = applyState.session;
+  const active = s && APPLY_ACTIVE.includes(s.state);
+  if (active && s.job_id === j.id) return '<button type="button" class="btn" data-act="apply" disabled>Agent is applying …</button>';
+  if (active) return '<button type="button" class="btn" data-act="apply" disabled title="The agent is busy with another application">Apply with agent</button>';
+  if (s && s.job_id === j.id && s.state === 'submitted') return '<button type="button" class="btn" data-act="apply" disabled>✓ Sent by the agent</button>';
+  const problem = applyState.problems[0];
+  return `<button type="button" class="btn" data-act="apply"${problem ? ` title="${esc(problem)}"` : ''}>Apply with agent</button>`;
+}
+
+function questionHtml(q) {
+  const id = `aq-${q.id}`;
+  const options = (list) => list.map((o) => `<option${o === q.value ? ' selected' : ''}>${esc(o)}</option>`).join('');
+  let input;
+  if (q.type === 'select' || q.type === 'radio') {
+    input = `<select id="${id}" data-q="${q.id}"><option value=""></option>${options(q.options)}</select>`;
+  } else if (q.type === 'checkbox') {
+    input = `<label class="q-check"><input type="checkbox" id="${id}" data-q="${q.id}"${q.value === 'true' ? ' checked' : ''}> Yes</label>`;
+  } else if (q.type === 'textarea' || q.kind === 'draft' || q.kind === 'cover') {
+    input = `<textarea id="${id}" data-q="${q.id}"${q.maxlength ? ` maxlength="${q.maxlength}"` : ''}>${esc(q.value)}</textarea>`
+      + `<span class="q-count" data-count="${q.id}">${q.value.length}${q.maxlength ? ` / ${q.maxlength}` : ''} characters</span>`;
+  } else {
+    const type = q.type === 'date' ? 'date' : q.type === 'number' ? 'number' : 'text';
+    const value = type === 'date' && !/^\d{4}-\d{2}-\d{2}$/.test(q.value) ? '' : q.value;
+    input = `<input type="${type}" id="${id}" data-q="${q.id}" value="${esc(value)}">`;
+  }
+  const remember = q.kind === 'ask'
+    ? `<label class="q-check"><input type="checkbox" data-remember="${q.id}"${q.remember ? ' checked' : ''}> Remember${q.topic_name ? ` as “${esc(q.topic_name)}”` : ''} for later applications</label>`
+    : '';
+  const note = [q.required ? 'Required' : 'Optional', q.note].filter(Boolean).join(' · ');
+  return `<div class="apply-q"><label class="q-label" for="${id}">${esc(q.label)}</label><span class="q-note">${esc(note)}</span>${input}${remember}</div>`;
+}
+
+const summaryHtml = (rows) => (rows.length ? `<div class="table-wrap"><table class="apply-summary"><thead><tr><th>Field</th><th>Value</th><th>From</th></tr></thead><tbody>${
+  rows.map((r) => `<tr><td>${esc(r.label)}</td><td>${esc(r.value)}</td><td class="src">${esc(r.source)}</td></tr>`).join('')}</tbody></table></div>` : '');
+
+function applyCard(j) {
+  const s = applyState.session;
+  if (!s || s.job_id !== j.id) return '';
+  const button = (act, text, primary) => `<button type="button" class="btn${primary ? ' primary' : ''}" data-apply="${act}">${text}</button>`;
+  const stop = APPLY_ACTIVE.includes(s.state) ? button('cancel', 'Stop') : '';
+  let body = `<p class="eval-note${s.state === 'failed' ? ' error' : ''}">${esc(s.message)}</p>`;
+  if (s.state === 'input') body += s.questions.map(questionHtml).join('') + `<div class="apply-buttons">${button('answer', 'Continue', true)}${stop}</div>`;
+  else if (s.state === 'review') body += summaryHtml(s.summary) + `<div class="apply-buttons">${button('submit', 'Send application', true)}${stop}</div>`;
+  else if (s.state === 'waiting') body += `<div class="apply-buttons">${button('continue', 'Continue', true)}${stop}</div>`;
+  else if (s.state === 'handover') body += `<div class="apply-buttons">${button('continue', 'Try again')}${stop}</div>`;
+  else if (s.state === 'check') body += `<div class="apply-buttons">${button('confirm', 'It was sent', true)}${button('continue', 'Not sent, look again')}${stop}</div>`;
+  else if (s.state === 'starting' || s.state === 'working') body += `<ul class="apply-log">${s.log.slice(-4).map((line) => `<li>${esc(line)}</li>`).join('')}</ul><div class="apply-buttons">${stop}</div>`;
+  else body += summaryHtml(s.summary);
+  return `<section class="eval"><span class="eval-title">${APPLY_TITLES[s.state] || 'Application'}</span>${body}</section>`;
+}
+
 function itemHtml(j) {
   const m = marks[j.id] || {};
   const cls = ['item', j.id === selected ? 'sel' : '', m.seen ? '' : 'unseen'].join(' ');
   const meta = [
-    `<span>${esc([relDate(j._date), ...j._sites.map((s) => SITES[s] || s)].filter(Boolean).join(' · '))}</span>`,
+    `<span>${esc([postedShort(j), ...j._sites.map(siteName)].filter(Boolean).join(' · '))}</span>`,
+    f.days && !timed(j) ? '<span class="tag" title="The source gives no time of day">date only</span>' : '',
     j.first_seen === DATA.generated && !m.seen ? '<span class="tag new">New</span>' : '',
     m.s === 'applied' ? '<span class="tag done">Applied</span>' : '',
     evalTag(j),
@@ -604,7 +718,7 @@ function itemHtml(j) {
 
 function renderList() {
   const words = f.q.toLowerCase().split(/\s+/).filter(Boolean);
-  const cutoff = f.days ? localDate(new Date(Date.now() - f.days * 864e5)) : '';
+  const cutoff = ageLimit();
   visible = jobs.filter((j) => inTab(j, f.tab) && passes(j, null, words, cutoff)).sort(sorters[f.sort] || sorters.date);
 
   const unsent = f.tab === 'saved' ? visible.filter((j) => !careerOps.sent.has(j.id)).length : 0;
@@ -635,7 +749,7 @@ function facetHtml(key, title, valuesOf, label, words, cutoff) {
 
 function renderFilters() {
   const words = f.q.toLowerCase().split(/\s+/).filter(Boolean);
-  const cutoff = f.days ? localDate(new Date(Date.now() - f.days * 864e5)) : '';
+  const cutoff = ageLimit();
   const focused = document.activeElement && document.activeElement.closest('aside') ? document.activeElement : null;
   const focusKey = focused && [focused.dataset.facet, focused.value, focused.dataset.tab, focused.dataset.days, focused.id];
 
@@ -652,7 +766,7 @@ function renderFilters() {
     <h2>Posted</h2><div class="seg">${days}</div>
     ${facetHtml('cities', 'City', (j) => [j.city], (v) => v || 'No location', words, cutoff)}
     ${facetHtml('terms', 'Search term', (j) => j.terms, (v) => v, words, cutoff)}
-    ${facetHtml('sites', 'Source', (j) => j._sites, (v) => SITES[v] || v, words, cutoff)}
+    ${facetHtml('sites', 'Source', (j) => j._sites, siteName, words, cutoff)}
     <h2>Other</h2>
     <label class="opt"><input type="checkbox" id="remote"${f.remote ? ' checked' : ''}><span>Remote only</span></label>
     ${active ? '<button type="button" class="btn" id="reset">Reset filters</button>' : ''}
@@ -676,12 +790,12 @@ function renderDetail() {
   const s = status(j);
   const sent = careerOps.sent.has(j.id);
   const links = Object.entries(j.links || {}).map(([site, url], i) =>
-    `<a class="btn${i ? '' : ' primary'}" href="${safeUrl(url)}" target="_blank" rel="noopener">${i ? '' : 'Open posting · '}${esc(SITES[site] || site)} ↗</a>`).join('');
+    `<a class="btn${i ? '' : ' primary'}" href="${safeUrl(url)}" target="_blank" rel="noopener">${i ? '' : 'Open posting · '}${esc(siteName(siteKey(j, site)))} ↗</a>`).join('');
   const types = String(j.job_type || '').split(',').map((t) => TYPES[t.trim()] || t.trim()).filter(Boolean);
   const level = j.job_level && j.job_level !== 'not applicable' ? j.job_level : '';
   const tags = [
     gone(j) && 'No longer listed',
-    relDate(j._date) && `Posted ${relDate(j._date)}`,
+    postedLong(j),
     ...types,
     level,
     j.is_remote && 'Remote',
@@ -700,8 +814,10 @@ function renderDetail() {
       ${toggle('applied', '✓ Applied', 'Mark as applied')}
       ${toggle('hidden', 'Unhide', 'Hide')}
       <button type="button" class="btn" data-act="send" aria-pressed="${sent}"${sent ? ' disabled' : ''}>${sent ? '✓ Sent to career-ops' : 'Send to career-ops'}</button>
+      ${applyButton(j)}
     </div>
     ${evalCard(j)}
+    <div id="apply-slot">${applyCard(j)}</div>
     <div class="desc">${j.description ? md(j.description) : '<p class="empty">No description was loaded for this job. “Open posting” leads to the original page.</p>'}</div>
   </div>`;
   if (el.dataset.job !== j.id) el.scrollTop = 0;
@@ -762,11 +878,22 @@ $('#list').addEventListener('click', (e) => {
 });
 $('#detail').addEventListener('click', (e) => {
   if (e.target.closest('#back')) { document.body.classList.remove('show-detail'); return; }
+  const step = e.target.closest('[data-apply]');
+  if (step) { applyAction(step.dataset.apply); return; }
   const act = e.target.closest('[data-act]');
   if (!act) return;
   if (act.dataset.act === 'send') sendSelected();
   else if (act.dataset.act === 'evaluate') evaluateJobs([selected]);
+  else if (act.dataset.act === 'apply') { const j = byId.get(selected); if (j) startApply(j, false); }
   else setStatus(act.dataset.act);
+});
+$('#detail').addEventListener('input', (e) => {
+  const count = e.target.dataset.q && document.querySelector(`[data-count="${e.target.dataset.q}"]`);
+  if (count) count.textContent = `${e.target.value.length}${e.target.maxLength > 0 ? ` / ${e.target.maxLength}` : ''} characters`;
+});
+$('#apply-status').addEventListener('click', () => {
+  const s = applyState.session;
+  if (s && byId.has(s.job_id)) select(s.job_id, true);
 });
 $('#detail').addEventListener('toggle', (e) => {
   if (e.target.matches && e.target.matches('details[data-report]') && e.target.open) loadReport(e.target);
@@ -950,6 +1077,96 @@ async function evaluateJobs(ids) {
   if (problem) showProgress(0, `Local evaluation is not set up: ${problem}`, 'note');
 }
 
+let applyPoll = null;
+const applied = new Set();
+const applyKey = () => {
+  const s = applyState.session;
+  return JSON.stringify([s && [s.job_id, s.state, s.message, s.questions.map((q) => q.id), s.summary.length, s.log], applyState.problems]);
+};
+const APPLY_PILL = {
+  starting: 'Application: starting', working: 'Application: working …', input: 'Application: needs your input',
+  waiting: 'Application: your turn in the browser', handover: 'Application: over to you', review: 'Application: ready to send',
+  check: 'Application: was it sent?',
+};
+
+function setApply(state) {
+  const before = applyKey();
+  applyState = { session: state.session || null, problems: state.problems || [] };
+  const s = applyState.session;
+  if (s && s.state === 'submitted' && !applied.has(s.job_id)) {
+    applied.add(s.job_id);
+    const j = byId.get(s.job_id);
+    const m = j && (marks[j.id] || (marks[j.id] = {}));
+    if (m && m.s !== 'applied') { m.s = 'applied'; m.job = snapshot(j); saveMarks(); update(); }
+  }
+  if (applyKey() !== before) {
+    const j = byId.get(selected);
+    const slot = document.getElementById('apply-slot');
+    const button = document.querySelector('#detail [data-act="apply"]');
+    if (j && slot) slot.innerHTML = applyCard(j);
+    if (j && button) button.outerHTML = applyButton(j);
+  }
+  const pill = $('#apply-status');
+  const text = s && APPLY_PILL[s.state];
+  pill.hidden = !text;
+  if (text) {
+    pill.textContent = text;
+    pill.classList.toggle('attention', !['starting', 'working'].includes(s.state));
+  }
+  clearTimeout(applyPoll);
+  if (s && APPLY_ACTIVE.includes(s.state)) applyPoll = setTimeout(loadApply, 2000);
+}
+
+async function loadApply() {
+  try {
+    setApply(await (await fetch('/api/apply', { cache: 'no-store' })).json());
+  } catch {
+    $('#apply-status').hidden = true;
+  }
+}
+
+async function startApply(j, confirmed) {
+  if (!SERVED) { showProgress(0, NO_SERVER, 'note'); return; }
+  let state;
+  try {
+    state = await (await fetch('/api/apply', { method: 'POST', body: JSON.stringify({ job: snapshot(j), confirmed }) })).json();
+  } catch {
+    showProgress(0, 'The agent could not be started. Please restart scraper.py.', 'note');
+    return;
+  }
+  if (state.warnings && state.warnings.length) {
+    if (window.confirm(`${state.warnings.join('\n')}\n\nApply anyway?`)) startApply(j, true);
+    return;
+  }
+  setApply(state);
+  if (state.error) showProgress(0, state.error, 'note');
+  else {
+    showProgress(0, 'The agent opens the job in its own browser window. Answer its questions here; nothing is sent without your approval.', 'note');
+    loadCareerOps();
+  }
+}
+
+async function applyAction(kind) {
+  const body = {};
+  if (kind === 'answer') {
+    body.answers = [...document.querySelectorAll('#apply-slot [data-q]')].map((el) => ({
+      id: el.dataset.q,
+      value: el.type === 'checkbox' ? (el.checked ? 'true' : '') : el.value,
+      remember: Boolean((document.querySelector(`#apply-slot [data-remember="${el.dataset.q}"]`) || {}).checked),
+    }));
+  }
+  if (kind === 'submit' && !window.confirm('Send this application now? This cannot be undone.')) return;
+  let state;
+  try {
+    state = await (await fetch(`/api/apply/${kind}`, { method: 'POST', body: JSON.stringify(body) })).json();
+  } catch {
+    showProgress(0, 'Lost the connection to the server. Is scraper.py still running?', 'note');
+    return;
+  }
+  setApply(state);
+  if (state.error) showProgress(0, state.error, 'note');
+}
+
 async function sendJobs(list) {
   if (!list.length) return;
   if (!SERVED) { showProgress(0, NO_SERVER, 'note'); return; }
@@ -997,7 +1214,7 @@ update();
 let last = null;
 try { last = sessionStorage.getItem('jobs-selected'); } catch {}
 select(visible.some((j) => j.id === last) ? last : (visible[0] || {}).id, false);
-if (SERVED) loadCareerOps();
+if (SERVED) { loadCareerOps(); loadApply(); }
 })();
 </script>
 </body>

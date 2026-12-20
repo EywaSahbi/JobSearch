@@ -1,9 +1,10 @@
 import html
 import json
 import os
+import queue
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlsplit
@@ -22,6 +23,7 @@ SYSTEMS = {
     "teamtailor": "Teamtailor",
     "greenhouse": "Greenhouse",
     "lever": "Lever",
+    "ashby": "Ashby",
     "join": "JOIN",
     "softgarden": "Softgarden",
 }
@@ -33,23 +35,66 @@ UNKNOWN_DAYS = 30
 MAX_FAILURES = 3
 MAX_PROBES = 20
 
-JOIN_PAGES = 20
+JOIN_PAGES = 40
+PACE = {"greenhouse": 0.2, "personio": 1.0, "recruitee": 0.5}
+LIMIT_WAITS = (30, 60, 120)
+REFUSED_FOR = 900
 
 SMARTRECRUITERS_API = "https://api.smartrecruiters.com/v1/companies"
-JOIN_API = "https://join.com/api/public/companies"
-JOIN_INTERVALS = {"PER_YEAR": "yearly", "PER_MONTH": "monthly", "PER_HOUR": "hourly"}
-NEXT_DATA = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
+ASHBY_API = "https://api.ashbyhq.com/posting-api/job-board"
+JOIN_DATA = re.compile(r'<script[^>]*id="island-page-data"[^>]*>(.*?)</script>', re.S)
+PAGE_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.S)
+TITLE_EXTRA = re.compile(r"^(?:jobs (?:bei|at|@)|(?:karriere|career) ?(?:board|seite|site|page) \|)\s*|\s+(?:jobs|job board|careers|stellenportal|karriereportal)$", re.I)
+TITLED = {"ashby", "lever", "personio", "softgarden"}
 SOFTGARDEN_LINK = re.compile(r'href="(?:\.\./)?(job/\d+/[^"?]*)[^"]*"[^>]*>(.*?)</a>', re.S)
 SOFTGARDEN_CITY = re.compile(r'<span class="location-view-item">(.*?)</span>', re.S)
 RECRUITEE_PATH = re.compile(r"/(?:l/[a-z]{2}/)?o/[^/]+")
 TEAMTAILOR_PATH = re.compile(r"/jobs/\d+-")
 ATS_LINK = re.compile(
     r"""https?://[^\s"'<>]*(?:jobs\.personio\.(?:de|com)|smartrecruiters\.com|myworkdayjobs\.com|recruitee\.com|"""
-    r"""teamtailor\.com|greenhouse\.io|lever\.co|join\.com/companies|softgarden\.io)[^\s"'<>]*"""
+    r"""teamtailor\.com|greenhouse\.io|lever\.co|ashbyhq\.com|join\.com/companies|softgarden\.io)[^\s"'<>]*"""
 )
-SPLIT = re.compile(r"[,/;|()]|\s[-–]\s")
-NOISE = re.compile(r"\b(?:office|standort|büro|buero|niederlassung|headquarters|hq|campus|remote|hybrid|home ?office)\b", re.I)
+SPLIT = re.compile(r"[,/;|()_]|\s[-–]\s")
+NOISE = re.compile(r"\b(?:office|standort|büro|buero|niederlassung|headquarters|hq|campus|remote|hybrid|home ?office|region|raum|großraum)\b", re.I)
+EDGES = re.compile(r"^[\W_]+|[\W_]+$")
 WORD = re.compile(r"[a-z0-9äöüß]+")
+LOCAL = threading.local()
+TURN = threading.Lock()
+NEXT = {}
+REFUSED = {}
+
+
+class Refused(requests.RequestException):
+    pass
+
+
+def wait_turn(owner):
+    with TURN:
+        now = time.monotonic()
+        if REFUSED.get(owner, 0) > now:
+            raise Refused(f"{owner} accepts no more requests right now")
+        at = max(now, NEXT.get(owner, 0))
+        NEXT[owner] = at + PACE.get(owner, 0)
+    time.sleep(at - now)
+
+
+def get(url, **kwargs):
+    if not hasattr(LOCAL, "session"):
+        LOCAL.session = requests.Session()
+    owner = (urlsplit(url).hostname or "").split(".")[-2:][0]
+    for wait in (*LIMIT_WAITS, None):
+        wait_turn(owner)
+        try:
+            return sources.get(url, LOCAL.session, **kwargs)
+        except requests.HTTPError as exc:
+            if exc.response.status_code != 429:
+                raise
+        with TURN:
+            if wait is None:
+                REFUSED[owner] = time.monotonic() + REFUSED_FOR
+            else:
+                NEXT[owner] = max(NEXT.get(owner, 0), time.monotonic() + wait)
+    raise Refused(f"{owner} accepts no more requests right now")
 
 
 def entry(system, ident, base):
@@ -86,6 +131,8 @@ def detect(url):
     match = re.fullmatch(r"jobs(\.eu)?\.lever\.co", host)
     if match and path:
         return entry("lever", ("eu:" if match.group(1) else "") + path[0], f"https://{host}/{path[0]}")
+    if host == "jobs.ashbyhq.com" and path:
+        return entry("ashby", path[0], f"https://{host}/{path[0]}")
     if host in ("join.com", "www.join.com") and len(path) >= 2 and path[0] == "companies":
         return entry("join", path[1], f"https://join.com/companies/{path[1]}")
     match = re.fullmatch(r"([a-z0-9-]+)\.softgarden\.io", host)
@@ -140,15 +187,16 @@ def probe(url, deep=False):
     return None
 
 
-def posting(title, company, cities, url, country=None, posted=None, remote=False, description=None, point=None, pay=None):
+def posting(title, company, cities, url, country=None, posted=None, remote=False, description=None, point=None, at=None, approx=False):
     return {
-        "pay": pay or {},
         "title": " ".join(html.unescape(title or "").split()),
         "company": company or "",
         "cities": [city for city in cities if isinstance(city, str) and city.strip()],
         "url": url,
         "country": (country or "").strip().lower() or None,
         "date": posted or None,
+        "posted_at": at,
+        "posted_approx": bool(at and approx),
         "remote": bool(remote),
         "description": description or None,
         "point": point,
@@ -160,7 +208,7 @@ def day(text):
 
 
 def fetch_personio(item, terms, countries):
-    root = ElementTree.fromstring(sources.get(item["base"] + "/xml", params={"language": "de"}).content)
+    root = ElementTree.fromstring(get(item["base"] + "/xml", params={"language": "de"}).content)
     found = []
     for position in root.iter("position"):
         offices = [office.text for office in position.iter("office") if office.text]
@@ -171,7 +219,7 @@ def fetch_personio(item, terms, countries):
         found.append(posting(
             position.findtext("name"), position.findtext("subcompany"), offices,
             f"{item['base']}/job/{position.findtext('id')}",
-            posted=day(position.findtext("createdAt")),
+            posted=day(position.findtext("createdAt")), at=sources.stamp(position.findtext("createdAt")),
             remote=any("remote" in office.lower() for office in offices),
             description=description,
         ))
@@ -182,9 +230,9 @@ def fetch_smartrecruiters(item, terms, countries):
     found = []
     for country in sorted(countries) or [None]:
         offset = 0
-        for _ in range(LIST_PAGES):
+        for _ in range(LIST_PAGES if terms else 1):
             params = {"limit": 100, "offset": offset, **({"country": country} if country else {})}
-            data = sources.get(f"{SMARTRECRUITERS_API}/{item['id']}/postings", params=params).json()
+            data = get(f"{SMARTRECRUITERS_API}/{item['id']}/postings", params=params).json()
             for job in data.get("content") or []:
                 where = job.get("location") or {}
                 try:
@@ -194,7 +242,7 @@ def fetch_smartrecruiters(item, terms, countries):
                 found.append(posting(
                     job.get("name"), (job.get("company") or {}).get("name"), [where.get("city")],
                     f"https://jobs.smartrecruiters.com/{item['id']}/{job.get('id')}",
-                    country=where.get("country"), posted=day(job.get("releasedDate")),
+                    country=where.get("country"), posted=day(job.get("releasedDate")), at=sources.stamp(job.get("releasedDate")),
                     remote=where.get("remote"), point=point,
                 ))
             offset += 100
@@ -219,12 +267,15 @@ def fetch_workday(item, terms, countries):
                 if not path or path in seen or not term_of(job.get("title"), terms):
                     continue
                 seen.add(path)
-                info = sources.get(api + path, headers=headers).json().get("jobPostingInfo") or {}
-                cities = [info.get("location")] + list(info.get("additionalLocations") or [])
+                try:
+                    info = get(api + path, headers=headers).json().get("jobPostingInfo") or {}
+                except ValueError:
+                    info = {}
+                cities = [info.get("location") or job.get("locationsText")] + list(info.get("additionalLocations") or [])
                 found.append(posting(
                     info.get("title") or job.get("title"), None, cities,
                     info.get("externalUrl") or f"https://{host}/{site}{path}",
-                    posted=day(info.get("startDate")), description=info.get("jobDescription"),
+                    posted=day(info.get("startDate")), at=sources.stamp(info.get("startDate")), description=info.get("jobDescription"),
                     remote=any("remote" in (city or "").lower() for city in cities),
                 ))
             if len(jobs) < 20:
@@ -233,12 +284,12 @@ def fetch_workday(item, terms, countries):
 
 
 def fetch_recruitee(item, terms, countries):
-    data = sources.get(item["base"] + "/api/offers/").json()
+    data = get(item["base"] + "/api/offers/").json()
     return [
         posting(
             job.get("title"), job.get("company_name"),
             [job.get("city")] + [place.get("city") for place in job.get("locations") or [] if isinstance(place, dict)],
-            job.get("careers_url"), country=job.get("country_code"), posted=day(job.get("published_at")),
+            job.get("careers_url"), country=job.get("country_code"), posted=day(job.get("published_at")), at=sources.stamp(job.get("published_at")),
             remote=job.get("remote"), description=(job.get("description") or "") + (job.get("requirements") or ""),
         )
         for job in data.get("offers") or []
@@ -251,7 +302,7 @@ def local_name(tag):
 
 
 def fetch_teamtailor(item, terms, countries):
-    root = ElementTree.fromstring(sources.get(item["base"] + "/jobs.rss").content)
+    root = ElementTree.fromstring(get(item["base"] + "/jobs.rss").content)
     found = []
     for job in root.iter("item"):
         fields = {}
@@ -264,7 +315,7 @@ def fetch_teamtailor(item, terms, countries):
             posted = None
         found.append(posting(
             (fields.get("title") or [""])[0], None, fields.get("city") or [], (fields.get("link") or [""])[0],
-            country=(fields.get("country") or [None])[0], posted=posted,
+            country=(fields.get("country") or [None])[0], posted=posted, at=sources.stamp((fields.get("pubDate") or [None])[0]),
             remote=(fields.get("remoteStatus") or [""])[0] == "fully",
             description=(fields.get("description") or [None])[0],
         ))
@@ -279,13 +330,15 @@ def board(item):
 def fetch_greenhouse(item, terms, countries):
     name, eu = board(item)
     api = "https://boards-api.eu.greenhouse.io" if eu else "https://boards-api.greenhouse.io"
-    data = sources.get(f"{api}/v1/boards/{name}/jobs", params={"content": "true"}).json()
+    data = get(f"{api}/v1/boards/{name}/jobs", params={"content": "true"} if terms else {}).json()
     found = []
     for job in data.get("jobs") or []:
         cities = [(job.get("location") or {}).get("name")] + [office.get("location") or office.get("name") for office in job.get("offices") or []]
+        first = sources.stamp(job.get("first_published"))
         found.append(posting(
-            job.get("title"), job.get("company_name"), cities, job.get("absolute_url"),
+            job.get("title"), TITLE_EXTRA.sub("", job.get("company_name") or ""), cities, job.get("absolute_url"),
             posted=day(job.get("first_published") or job.get("updated_at")),
+            at=first or sources.stamp(job.get("updated_at")), approx=not first,
             remote=any("remote" in (city or "").lower() for city in cities),
             description=html.unescape(job.get("content") or ""),
         ))
@@ -296,7 +349,7 @@ def fetch_lever(item, terms, countries):
     name, eu = board(item)
     api = "https://api.eu.lever.co" if eu else "https://api.lever.co"
     found = []
-    for job in sources.get(f"{api}/v0/postings/{name}", params={"mode": "json"}).json():
+    for job in get(f"{api}/v0/postings/{name}", params={"mode": "json"}).json():
         categories = job.get("categories") or {}
         lists = "".join(f"<h3>{html.escape(part.get('text') or '')}</h3><ul>{part.get('content') or ''}</ul>" for part in job.get("lists") or [])
         created = job.get("createdAt")
@@ -304,53 +357,52 @@ def fetch_lever(item, terms, countries):
             job.get("text"), None, categories.get("allLocations") or [categories.get("location")], job.get("hostedUrl"),
             country=job.get("country"),
             posted=datetime.fromtimestamp(created / 1000, timezone.utc).date().isoformat() if isinstance(created, (int, float)) else None,
+            at=sources.stamp(created) if isinstance(created, (int, float)) else None,
             remote=job.get("workplaceType") == "remote",
             description=(job.get("description") or "") + lists + (job.get("additional") or ""),
         ))
     return [job for job in found if job["url"]]
 
 
-def join_pay(job):
-    low, high = job.get("salaryAmountFrom") or {}, job.get("salaryAmountTo") or {}
-    interval = JOIN_INTERVALS.get(job.get("salaryFrequency"))
-    if not (job.get("settings") or {}).get("showSalary") or not low.get("amount") or not interval:
-        return None
-    return {
-        "min_amount": low["amount"] / 100,
-        "max_amount": (high.get("amount") or low["amount"]) / 100,
-        "currency": low.get("currency") or "EUR",
-        "interval": interval,
-    }
+def fetch_ashby(item, terms, countries):
+    found = []
+    for job in get(f"{ASHBY_API}/{item['id']}").json().get("jobs") or []:
+        if job.get("isListed") is False:
+            continue
+        address = (job.get("address") or {}).get("postalAddress") or {}
+        home = ", ".join(filter(None, (address.get("addressLocality"), address.get("addressCountry"))))
+        found.append(posting(
+            job.get("title"), None,
+            [job.get("location"), home] + [place.get("location") for place in job.get("secondaryLocations") or []],
+            job.get("jobUrl"), posted=day(job.get("publishedAt")), at=sources.stamp(job.get("publishedAt")),
+            remote=job.get("isRemote") or job.get("workplaceType") == "Remote", description=job.get("descriptionHtml"),
+        ))
+    return [job for job in found if job["url"]]
 
 
 def fetch_join(item, terms, countries):
-    if not item.get("join_id"):
-        match = NEXT_DATA.search(sources.get(item["base"]).text)
-        props = (json.loads(match.group(1)).get("props") or {}).get("pageProps") or {} if match else {}
-        # JOIN serves two page versions: the company sits in pageData or in initialState.
-        company = (props.get("pageData") or {}).get("company") or (props.get("initialState") or {}).get("company") or {}
-        if not company.get("id"):
-            raise ValueError("JOIN company page without company data")
-        item["join_id"], item["join_name"] = company["id"], company.get("name")
     found = []
     for number in range(1, JOIN_PAGES + 1):
-        data = sources.get(f"{JOIN_API}/{item['join_id']}/jobs", params={"page": number, "pageSize": 5}).json()
-        for job in data.get("items") or []:
+        match = JOIN_DATA.search(get(item["base"], params={"page": number}).text)
+        data = (json.loads(match.group(1)).get("pageData") or {}) if match else {}
+        if "jobs" not in data:
+            raise ValueError("JOIN company page without job data")
+        jobs = data["jobs"] or {}
+        for job in jobs.get("items") or []:
             city = job.get("city") or {}
-            point = (city["lat"], city["lng"]) if isinstance(city.get("lat"), (int, float)) and isinstance(city.get("lng"), (int, float)) else None
             if job.get("idParam"):
                 found.append(posting(
-                    job.get("title"), item.get("join_name"), [city.get("cityName")], f"{item['base']}/{job['idParam']}",
-                    country=city.get("countryCode") or (job.get("country") or {}).get("iso3166"), posted=day(job.get("createdAt")),
-                    remote=job.get("workplaceType") == "REMOTE", point=point, pay=join_pay(job),
+                    job.get("title"), (data.get("company") or {}).get("name"), [city.get("cityName")], f"{item['base']}/{job['idParam']}",
+                    country=(job.get("country") or {}).get("iso3166") or city.get("countryName"),
+                    remote=job.get("workplaceType") == "REMOTE",
                 ))
-        if not data.get("items") or number >= ((data.get("pagination") or {}).get("pageCount") or 1):
+        if not jobs.get("items") or number >= ((jobs.get("pagination") or {}).get("pageCount") or 1):
             break
     return found
 
 
 def fetch_softgarden(item, terms, countries):
-    page = sources.get(item["base"] + "/de/vacancies").text
+    page = get(item["base"] + "/de/vacancies").text
     found = []
     for block in page.split('<div class="matchElement"')[1:]:
         link = SOFTGARDEN_LINK.search(block)
@@ -369,9 +421,64 @@ FETCH = {
     "teamtailor": fetch_teamtailor,
     "greenhouse": fetch_greenhouse,
     "lever": fetch_lever,
+    "ashby": fetch_ashby,
     "join": fetch_join,
     "softgarden": fetch_softgarden,
 }
+
+
+def page_name(item):
+    if item["system"] not in TITLED:
+        return ""
+    try:
+        match = PAGE_TITLE.search(get(item["base"]).content.decode("utf-8", "replace"))
+    except requests.RequestException:
+        return ""
+    return TITLE_EXTRA.sub("", " ".join(html.unescape(match.group(1)).split())).strip() if match else ""
+
+
+def read_jobs(item, terms, countries):
+    jobs = [job for job in FETCH[item["system"]](item, terms, countries) if job["url"] and term_of(job["title"], terms)]
+    if jobs and not item.get("name"):
+        item["name"] = page_name(item) or jobs[0]["company"]
+    return jobs
+
+
+class Reader:
+    def __init__(self, terms, countries):
+        self.terms = terms
+        self.countries = countries
+        self.items = {}
+        self.lines = {}
+        self.done = queue.SimpleQueue()
+
+    def add(self, items):
+        for item in items:
+            if key_of(item) in self.items:
+                continue
+            self.items[key_of(item)] = item
+            line, workers = self.lines.setdefault(item["system"], (queue.SimpleQueue(), []))
+            line.put(item)
+            if len(workers) < WORKERS:
+                workers.append(threading.Thread(target=self.work, args=(line,), daemon=True))
+                workers[-1].start()
+
+    def work(self, line):
+        while True:
+            item = line.get()
+            if item is None:
+                return
+            try:
+                self.done.put((item, read_jobs(item, self.terms, self.countries), None))
+            except Exception as exc:
+                self.done.put((item, [], exc))
+
+    def results(self):
+        for _ in range(len(self.items)):
+            yield self.done.get()
+        for line, workers in self.lines.values():
+            for _ in workers:
+                line.put(None)
 
 
 def words(text):
@@ -392,21 +499,53 @@ def city_names(cities, skip):
     names = []
     for text in cities:
         for part in SPLIT.split(text):
-            name = " ".join(NOISE.sub(" ", part).split())
-            if len(name) > 1 and name.lower() not in skip and name not in names:
+            name = EDGES.sub("", " ".join(NOISE.sub(" ", part).split()))
+            if len(name) > 2 and name.lower() not in skip and name not in names:
                 names.append(name)
     return names
 
 
-def same_country(job, location):
-    return job["country"] is None or job["country"] in (location["country"], location.get("country_name", "").lower())
+def named_countries(text, towns):
+    parts = (EDGES.sub("", " ".join(NOISE.sub(" ", part).split())) for part in SPLIT.split(text))
+    return {code for code in map(towns.country, parts) if code}
 
 
-def place_of(job, checks, skip):
-    names = city_names(job["cities"], skip)
+def country_of(job, towns):
+    return towns.country(job["country"]) or job["country"]
+
+
+def text_countries(text, towns, least=0):
+    return named_countries(text, towns) or {code for name in city_names([text], ()) for code in towns.countries(name, least)}
+
+
+def countries_of(job, towns):
+    if job["country"]:
+        return {country_of(job, towns)}
+    return set().union(*(text_countries(text, towns) for text in job["cities"]))
+
+
+def points_of(job, towns):
+    if job["point"]:
+        return [job["point"]]
+    return [(lat, lon) for name in city_names(job["cities"], ()) for _, lat, lon, _ in towns.find(name)[:1]]
+
+
+def names_in(job, location, towns, skip):
+    found = {text: text_countries(text, towns, geo.FAR_TOWN_FROM) for text in job["cities"]}
+    named = set().union(*(named_countries(text, towns) for text in job["cities"]))
+    abroad = bool(named) and location["country"] not in named
+    return city_names([text for text, codes in found.items() if location["country"] in codes or not (codes or abroad)], skip)
+
+
+def place_of(job, checks, skip, towns, home=None):
+    country = country_of(job, towns)
+    known = countries_of(job, towns)
+    if not known and home and not city_names(job["cities"], skip):
+        known = {home}
     for location, inside in checks:
-        if not same_country(job, location):
+        if country and country not in (location["country"], location.get("country_name", "").lower()):
             continue
+        names = names_in(job, location, towns, skip)
         if job["point"]:
             if geo.distance((location["lat"], location["lon"]), job["point"]) <= location["radius_km"]:
                 return location, names[0] if names else ""
@@ -414,10 +553,11 @@ def place_of(job, checks, skip):
         for name in names:
             if inside(name):
                 return location, name
-    if job["remote"] and job["country"]:
-        location = next((location for location, _ in checks if same_country(job, location)), None)
-        if location:
-            return location, names[0] if names else ""
+    if job["remote"]:
+        for location, _ in checks:
+            if location["country"] in known or location.get("country_name", "").lower() in known:
+                towns_here = (name for name in names_in(job, location, towns, skip) if location["country"] in towns.countries(name))
+                return location, next(towns_here, "")
     return None
 
 
@@ -433,13 +573,14 @@ def details(url):
             if section.get("text")
         )
         return {"description": sources.markdown(text) or None}
-    item = sources.job_posting(sources.get(url).text)
+    item = sources.job_posting(sources.get(url).content.decode("utf-8", "replace"))
     if not item:
         return {}
     return {
         "description": sources.markdown(html.unescape(item["description"])),
         "job_type": sources.employment(item),
         "date_posted": day(item.get("datePosted")),
+        "posted_at": sources.stamp(item.get("datePosted")),
     }
 
 
@@ -536,47 +677,51 @@ class Registry:
                     del self.data["unknown"][marker]
             return [self.data["companies"][key] for key in sorted(chosen)]
 
-    def collect(self, settings, places, today, skip, progress=lambda done, total, name: None):
-        items = self.active(settings.get("companies") or [], today)
-        countries = {location["country"] for location in settings["locations"]}
-        results, failed = {}, []
-        with ThreadPoolExecutor(WORKERS) as pool:
-            jobs = {pool.submit(FETCH[item["system"]], item, settings["terms"], countries): item for item in items}
-            for done, future in enumerate(as_completed(jobs), 1):
-                item = jobs[future]
-                progress(done, len(items), item.get("name") or item["id"])
-                try:
-                    results[key_of(item)] = future.result()
-                except Exception:
-                    failed.append(item)
+    def read_ahead(self, settings, today):
+        reader = Reader(settings["terms"], {location["country"] for location in settings["locations"]})
+        reader.add(self.active(settings.get("companies") or [], today))
+        return reader
+
+    def collect(self, reader, settings, places, today, skip, progress=lambda done, total, name: None):
+        reader.add(self.active(settings.get("companies") or [], today))
+        items = list(reader.items.values())
+        results, failed, refused = {}, [], set()
+        for done, (item, jobs, error) in enumerate(reader.results(), 1):
+            progress(done, len(items), item.get("name") or item["id"])
+            if error is None:
+                results[key_of(item)] = jobs
+                continue
+            failed.append(item)
+            if isinstance(error, Refused):
+                refused.add(key_of(item))
         checks = [(location, places.within(location)) for location in settings["locations"]]
+        answering = {key.split(":", 1)[0] for key in results}
         rows = []
-        with self.lock:
-            for item in items:
-                key = key_of(item)
-                if key not in results:
-                    item["failures"] = item.get("failures", 0) + 1
+        for item in items:
+            key = key_of(item)
+            if key not in results:
+                item["failures"] = item.get("failures", 0) + (item["system"] in answering and key not in refused)
+                continue
+            item["failures"] = 0
+            matched = 0
+            for job in results[key]:
+                where = place_of(job, checks, skip, places.towns, item.get("home"))
+                if not where:
                     continue
-                item["failures"] = 0
-                matched = 0
-                for job in results[key]:
-                    term = term_of(job["title"], settings["terms"])
-                    where = term and job["url"] and place_of(job, checks, skip)
-                    if not where:
-                        continue
-                    location, city = where
-                    company = item.get("name") or job["company"] or item["id"]
-                    if not item.get("name") and job["company"]:
-                        item["name"] = job["company"]
-                    row = sources.row(
-                        "companies", job["title"], company, city, job["url"], job["date"],
-                        is_remote=job["remote"],
-                        description=sources.markdown(job["description"]) if job["description"] else None,
-                        **job["pay"],
-                    )
-                    row["location"] = ", ".join(part for part in (city, location.get("country_name")) if part)
-                    rows.append((row, term))
-                    matched += 1
-                if matched:
-                    item["last_match"] = today
+                location, city = where
+                term = term_of(job["title"], settings["terms"])
+                company = item.get("name") or job["company"] or item["id"]
+                row = sources.row(
+                    "companies", job["title"], company, city, job["url"], job["date"],
+                    is_remote=job["remote"],
+                    description=sources.markdown(job["description"]) if job["description"] else None,
+                    posted_at=job.get("posted_at"),
+                    posted_approx=job.get("posted_approx", False),
+                    portal=SYSTEMS[item["system"]],
+                )
+                row["location"] = ", ".join(part for part in (city, location.get("country_name")) if part)
+                rows.append((row, term))
+                matched += 1
+            if matched:
+                item["last_match"] = today
         return rows, failed, len(items)

@@ -20,6 +20,7 @@ MAX_TEXT = 100
 MAX_COMPANIES = 200
 MAX_URL = 500
 RADIUS_KM = (5, 200)
+AGES = (24, 72, 168, 336, 720)
 WEB_ADDRESS = re.compile(r"https?://[^\s/?#]+\.[^\s/?#]+(?:[/?#]\S*)?", re.IGNORECASE)
 
 DEFAULTS = {
@@ -29,6 +30,7 @@ DEFAULTS = {
     "exclude_title": [],
     "keep_title": [],
     "companies": [],
+    "hours": 168,
 }
 NOT_READY = "Set up your search first: open “Search settings”, add at least one place and one search term, and save."
 
@@ -145,9 +147,13 @@ def validate(data):
     if len(companies) > MAX_COMPANIES:
         errors.append(f"Use at most {MAX_COMPANIES} company career pages.")
 
+    hours = data.get("hours", DEFAULTS["hours"])
+    if hours not in AGES or isinstance(hours, bool):
+        errors.append("Choose a posting age from the list.")
+
     if errors:
         return None, errors
-    return {"locations": locations, "terms": terms, "sites": sites, **filters, "companies": companies}, []
+    return {"locations": locations, "terms": terms, "sites": sites, **filters, "companies": companies, "hours": hours}, []
 
 
 def load(path):

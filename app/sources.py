@@ -4,6 +4,8 @@ import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
 
 import requests
 from markdownify import markdownify
@@ -30,17 +32,42 @@ INTERVALS = {"Annually": "yearly", "Monthly": "monthly", "Hourly": "hourly"}
 EMPLOYMENT = {"FULL_TIME": "fulltime", "PART_TIME": "parttime", "INTERN": "internship", "CONTRACTOR": "contract", "TEMPORARY": "temporary"}
 
 COUNTRIES = {"arbeitsagentur": {"de"}, "stepstone": {"de"}, "absolventa": {"de"}}
+BERLIN = ZoneInfo("Europe/Berlin")
 
 
-def get(url, **kwargs):
+def get(url, session=requests, **kwargs):
     headers = {"User-Agent": USER_AGENT, **kwargs.pop("headers", {})}
-    res = requests.get(url, headers=headers, timeout=TIMEOUT, **kwargs)
+    res = session.get(url, headers=headers, timeout=TIMEOUT, **kwargs)
     res.raise_for_status()
     return res
 
 
 def cutoff(hours_old):
     return datetime.now(timezone.utc) - timedelta(hours=hours_old)
+
+
+def utc_text(moment):
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def stamp(value, zone=timezone.utc):
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            return utc_text(datetime.fromtimestamp(value / 1000 if value > 1e11 else value, timezone.utc))
+        text = str(value).strip()
+        if text.endswith(" UTC"):
+            text = text[:-4] + "+00:00"
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            moment = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    if len(text) <= 10 or (moment.hour, moment.minute, moment.second, moment.microsecond) == (0, 0, 0, 0):
+        return None
+    return utc_text(moment if moment.tzinfo else moment.replace(tzinfo=zone))
 
 
 def slug(text):
@@ -92,11 +119,14 @@ def arbeitsagentur_rows(payload):
         address = ((item.get("stellenlokationen") or [{}])[0] or {}).get("adresse") or {}
         part_time = any(value for key, value in item.items() if key.startswith("arbeitszeitTeilzeit"))
         types = [name for name, on in (("fulltime", item.get("arbeitszeitVollzeit")), ("parttime", part_time)) if on]
+        first, changed = item.get("datumErsteVeroeffentlichung"), str(item.get("aenderungsdatum") or "")
+        at = stamp(changed, BERLIN) if first and changed[:10] == first else None
         rows.append(row(
-            "arbeitsagentur", title, item.get("firma"), address.get("ort") or "", BA_PAGE + ref,
-            item.get("datumErsteVeroeffentlichung"),
+            "arbeitsagentur", title, item.get("firma"), address.get("ort") or "", BA_PAGE + ref, first,
             job_type=", ".join(types) or None,
             is_remote=bool(item.get("homeofficemoeglich")),
+            posted_at=at,
+            posted_approx=bool(at),
         ))
     return rows
 
@@ -133,11 +163,11 @@ def stepstone_rows(page, location, stop, inside=None):
     if not match:
         return []
     state, _ = json.JSONDecoder().raw_decode(page, match.end())
-    oldest = stop.date().isoformat()
+    oldest, limit = stop.date().isoformat(), utc_text(stop)
     rows = []
     for item in (state.get("searchResults") or {}).get("items") or []:
-        posted = (item.get("datePosted") or "")[:10]
-        if not item.get("title") or not item.get("url") or (posted and posted < oldest):
+        posted, at = (item.get("datePosted") or "")[:10], stamp(item.get("datePosted"))
+        if not item.get("title") or not item.get("url") or (at < limit if at else posted and posted < oldest):
             continue
         cities = [city.strip() for city in (item.get("location") or "").split(",") if city.strip()]
         city, keep = choose_city(cities, location, inside)
@@ -155,6 +185,7 @@ def stepstone_rows(page, location, stop, inside=None):
         rows.append(row(
             "stepstone", item["title"], item.get("companyName"), city, item["url"].split("?")[0], posted or None,
             is_remote=item.get("workFromHome") not in (None, "", "0", 0),
+            posted_at=at,
             **pay,
         ))
     return rows
@@ -231,6 +262,7 @@ def absolventa_fields(page):
         "description": markdown(html.unescape(item["description"])),
         "job_type": employment(item),
         "date_posted": (item.get("datePosted") or "")[:10] or None,
+        "posted_at": stamp(item.get("datePosted")),
     }
 
 

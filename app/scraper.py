@@ -6,24 +6,28 @@ import sys
 import threading
 import time
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from jobspy import scrape_jobs
 from jobspy.glassdoor.constant import domains as GLASSDOOR_DOMAINS
+from jobspy.indeed import Indeed
 from jobspy.indeed.constant import countries as INDEED_COUNTRIES, country_codes as INDEED_CODES
+from jobspy.linkedin import LinkedIn
 from jobspy.model import Country, country_aliases
 
+import apply
+import apply_rules
 import career_ops
 import companies
 import config
+import directory
 import places
 import sources
 
 RESULTS_PER_SEARCH = 30
-HOURS_OLD = 168
 MAX_DETAILS = 200
 
 PORT = 8765
@@ -39,6 +43,7 @@ SETTINGS_FILE = ROOT / "settings.json"
 CAREER_OPS_DIR = ROOT / "career-ops"
 PLACES = places.Places(OUTPUT_DIR / "places.json")
 COMPANIES = companies.Registry(OUTPUT_DIR / "companies.json")
+DIRECTORY = directory.Directory(OUTPUT_DIR / "directory.json", COMPANIES, PLACES.towns)
 
 JOBSPY_COUNTRIES = {code.lower(): country for country, code in INDEED_CODES.items()}
 COUNTRIES = {
@@ -52,6 +57,44 @@ NO_CITY = {"north rhine-westphalia", "nordrhein-westfalen", "nw", "germany", "de
     str(getattr(name, "value", name)).lower() for name in (*Country, *INDEED_COUNTRIES.values(), *country_aliases)
 } - CITY_STATES)
 INTERVALS = {"yearly": "year", "monthly": "month", "weekly": "week", "daily": "day", "hourly": "hour"}
+AGO = re.compile(r"(\d+)\s*(minute|minuten|min|hour|stunde|std)", re.IGNORECASE)
+POSTED = {}
+
+
+def linkedin_posted(card, *_):
+    tag = card.find("time")
+    found = AGO.search(tag.get_text(" ", strip=True)) if tag else None
+    if not found:
+        return None
+    unit = "hours" if found.group(2).lower().startswith(("hour", "stunde", "std")) else "minutes"
+    return sources.utc_text(datetime.now(timezone.utc) - timedelta(**{unit: int(found.group(1))})), True
+
+
+def indeed_posted(raw, *_):
+    return sources.stamp(raw.get("dateOnIndeed")), False
+
+
+def remember_posted(cls, read):
+    original = getattr(cls, "_process_job", None)
+    if original is None:
+        print(f"{cls.__name__}: JobSpy changed, posting times fall back to dates", flush=True)
+        return
+
+    def process(self, *args):
+        post = original(self, *args)
+        try:
+            found = read(*args)
+        except Exception:
+            found = None
+        if found and found[0]:
+            POSTED[post.job_url] = found
+        return post
+
+    cls._process_job = process
+
+
+remember_posted(Indeed, indeed_posted)
+remember_posted(LinkedIn, linkedin_posted)
 
 
 def title_pattern(words):
@@ -105,21 +148,34 @@ def to_record(row, term, now):
         "city": city,
         "location": row.get("location") or "",
         "date_posted": str(row["date_posted"]) if row.get("date_posted") else None,
+        "posted_at": row.get("posted_at"),
+        "posted_approx": bool(row.get("posted_at") and row.get("posted_approx")),
         "job_type": row.get("job_type"),
         "job_level": row.get("job_level"),
         "is_remote": bool(row.get("is_remote")),
         "salary": salary_of(row),
         "description": row.get("description"),
+        "apply_url": row.get("job_url_direct") or None,
         "links": {row["site"]: row["job_url"]},
+        "portal": row.get("portal"),
         "terms": [term],
         "first_seen": now,
         "last_seen": now,
     }
 
 
+def keep_posted(job, other):
+    found = [one for one in (job, other) if one.get("posted_at")]
+    if found:
+        best = min(found, key=lambda one: (bool(one.get("posted_approx")), one["posted_at"]))
+        job["posted_at"], job["posted_approx"] = best["posted_at"], bool(best.get("posted_approx"))
+
+
 def carry(rec, old):
     if old:
         rec["first_seen"] = old["first_seen"]
+        rec["apply_url"] = rec.get("apply_url") or old.get("apply_url")
+        keep_posted(rec, old)
         for field in ("description", "salary", "job_type", "job_level", "date_posted"):
             if not rec.get(field) and old.get(field):
                 rec[field] = old[field]
@@ -138,6 +194,8 @@ def retain(db, old, failed, keep_ids, now, lost_prefixes=()):
         if job_id in db:
             for site, url in lost.items():
                 db[job_id]["links"].setdefault(site, url)
+                if site == "companies":
+                    db[job_id]["portal"] = db[job_id].get("portal") or job.get("portal")
         elif lost:
             db[job_id] = {**job, "last_seen": now}
             kept += 1
@@ -155,6 +213,9 @@ def merge(db, rec):
     old["links"].update(rec["links"])
     old["terms"] = sorted(set(old["terms"]) | set(rec["terms"]))
     old["is_remote"] = old["is_remote"] or rec["is_remote"]
+    old["apply_url"] = old.get("apply_url") or rec.get("apply_url")
+    old["portal"] = old.get("portal") or rec.get("portal")
+    keep_posted(old, rec)
     for field in ("description", "salary", "job_type", "job_level", "date_posted"):
         if not old.get(field) and rec.get(field):
             old[field] = rec[field]
@@ -181,6 +242,7 @@ def search(site, term, location, hours_old, inside=None):
         return sources.SEARCH[site](term, location, hours_old, RESULTS_PER_SEARCH, inside)
     country = JOBSPY_COUNTRIES.get(location["country"])
     named = site == "linkedin" and location.get("country_name")
+    POSTED.clear()
     df = scrape_jobs(
         site_name=[site],
         search_term=term,
@@ -196,7 +258,10 @@ def search(site, term, location, hours_old, inside=None):
     error = df.attrs.get("errors", {}).get(site)
     if error:
         raise RuntimeError(error)
-    return df.astype(object).where(df.notna(), None).to_dict("records")
+    rows = df.astype(object).where(df.notna(), None).to_dict("records")
+    for row in rows:
+        row["posted_at"], row["posted_approx"] = POSTED.get(row.get("job_url"), (None, False))
+    return rows
 
 
 def no_progress(phase, done, total, text):
@@ -217,13 +282,13 @@ def add_rows(db, old, rows, now, rules):
     return new, dropped
 
 
-def scrape_companies(db, old, settings, now, rules, progress, places, registry, start, total):
+def scrape_companies(db, old, settings, now, rules, progress, places, registry, reader, start, total):
     weight = total - start
 
     def step(done, count, name):
         progress("search", start + weight * done // max(count, 1), total, f"Company sites: {done} of {count} ({name})")
 
-    rows, failed, count = registry.collect(settings, places, now[:10], NO_CITY, step)
+    rows, failed, count = registry.collect(reader, settings, places, now[:10], NO_CITY, step)
     new, dropped = add_rows(db, old, rows, now, rules)
     note = f", {len(failed)} could not be read" if failed else ""
     print(f"[companies] {count} company career sites: {len(rows) - dropped} matching jobs{note}", flush=True)
@@ -239,6 +304,7 @@ def scrape(old, settings, sites, hours_old, now, progress=no_progress, places=PL
     db, failed, lost_prefixes = {}, set(), []
     new = dropped = done = 0
     registry.start()
+    reader = registry.read_ahead(settings, now[:10]) if with_companies else None
     for term, location, here in groups:
         inside = places.within(location)
         counts = []
@@ -263,7 +329,7 @@ def scrape(old, settings, sites, hours_old, now, progress=no_progress, places=PL
             counts.append(f"{site} {len(wanted)}")
         print(f"[{done:>2}/{searches}] {term} · {location['name']}: {', '.join(counts)}", flush=True)
     if with_companies:
-        found, skipped, broken, count = scrape_companies(db, old, settings, now, rules, progress, places, registry, done, total)
+        found, skipped, broken, count = scrape_companies(db, old, settings, now, rules, progress, places, registry, reader, done, total)
         new, dropped = new + found, dropped + skipped
         if count and len(broken) == count:
             failed.add("companies")
@@ -337,6 +403,7 @@ def fetch_details(db, loaders, limit, progress=no_progress, pause=0.4):
             for key in ("description", "job_level", "job_type", "date_posted"):
                 if fields.get(key) and not job.get(key):
                     job[key] = fields[key]
+            keep_posted(job, fields)
         else:
             streak = streaks.setdefault(site, [])
             streak.append(job)
@@ -382,6 +449,11 @@ def run_scrape(settings, sites, hours_old, fast, progress=no_progress):
     now = datetime.now().isoformat(timespec="seconds")
     old, _ = read_db(title_rules(settings))
     PLACES.reset()
+    try:
+        PLACES.towns.load()
+    except Exception as exc:
+        print(f"The list of towns could not be loaded, so every town is looked up online: {exc}", flush=True)
+    DIRECTORY.start({**settings, "sites": sites})
     db, new, failed, lost_prefixes = scrape(old, settings, sites, hours_old, now, progress)
     kept = retain(db, old, failed, sent_to_career_ops(), now, lost_prefixes)
     save(db, now, settings)
@@ -411,7 +483,7 @@ def start_scrape(args):
 
     def work():
         try:
-            new, total = run_scrape(settings, sites, args.hours, args.fast, progress)
+            new, total = run_scrape(settings, sites, args.hours or settings["hours"], args.fast, progress)
             STATE.update(new=new, total=total, percent=100, text="Done")
         except Exception as exc:
             print(f"Scraping failed: {exc!r}", flush=True)
@@ -422,8 +494,22 @@ def start_scrape(args):
     threading.Thread(target=work, daemon=True).start()
 
 
-EVAL = {"running": False, "current": None, "started": 0.0, "queue": [], "failed": {}}
+EVAL = {"running": False, "paused": False, "current": None, "started": 0.0, "queue": [], "failed": {}}
 EVAL_LOCK = threading.Lock()
+APPLY = {"session": None}
+APPLY_LOCK = threading.Lock()
+
+
+def applying():
+    session = APPLY["session"]
+    return bool(session) and session.public()["state"] in apply.BUSY
+
+
+def apply_state(root, **extra):
+    session = APPLY["session"]
+    state = session.public() if session else None
+    busy = state and state["state"] in apply.ACTIVE
+    return {"session": state, "problems": [] if busy else apply.problems(root, LOCAL_MODEL), **extra}
 
 
 def career_log(text):
@@ -444,6 +530,10 @@ def queue_evaluation(root, ids):
 
 def evaluate_queue(root):
     while True:
+        while applying():
+            EVAL["paused"] = True
+            time.sleep(2)
+        EVAL["paused"] = False
         with EVAL_LOCK:
             if not EVAL["queue"]:
                 EVAL.update(running=False, current=None)
@@ -462,6 +552,7 @@ def evaluate_queue(root):
             career_log(f"{result['score']}/5 in {result['minutes']:.0f} min → {result['report']}")
             try:
                 career_ops.merge_tracker(root, career_log)
+                apply.after_evaluation(root, OUTPUT_DIR, job_id)
             except Exception as exc:
                 career_log(f"The tracker could not be updated: {exc}")
         else:
@@ -477,6 +568,7 @@ def career_ops_state(root, **extra):
         evaluation = {
             "model": LOCAL_MODEL,
             "running": EVAL["running"],
+            "paused": EVAL["paused"],
             "current": EVAL["current"],
             "elapsed": round(time.time() - EVAL["started"]) if EVAL["current"] else 0,
             "queue": list(EVAL["queue"]),
@@ -549,6 +641,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_career_ops()
         if url.path == "/api/career-ops/report":
             return self.reply_report(parse_qs(url.query))
+        if url.path == "/api/apply":
+            return self.reply_json(apply_state(self.career_ops_dir))
         if url.path == "/api/settings":
             return self.reply_settings()
         if url.path == "/api/places":
@@ -567,6 +661,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_to_career_ops()
         if self.path == "/api/career-ops/evaluate":
             return self.evaluate_sent()
+        if self.path == "/api/apply":
+            return self.start_apply()
+        if self.path.startswith("/api/apply/"):
+            return self.apply_command(self.path.rsplit("/", 1)[1])
         if self.path == "/api/settings":
             return self.save_settings()
         if self.path != "/api/scrape":
@@ -581,7 +679,7 @@ class Handler(BaseHTTPRequestHandler):
             {"name": name, "label": label, "countries": sorted(COUNTRIES[name]) if name in COUNTRIES else None}
             for name, label in config.SOURCES.items()
         ]
-        self.reply_json({"settings": config.load(self.settings_file), "sources": offered, "running": STATE["running"]})
+        self.reply_json({"settings": config.load(self.settings_file), "sources": offered, "running": STATE["running"], "directory": DIRECTORY.status()})
 
     def save_settings(self):
         data = self.read_json()
@@ -598,6 +696,7 @@ class Handler(BaseHTTPRequestHandler):
                     save(db, generated, settings)
             except OSError as exc:
                 return self.reply_json({"errors": [f"Saving failed: {exc}"]}, 500)
+        DIRECTORY.start(settings)
         self.reply_json({"settings": settings})
 
     def find_places(self, query):
@@ -652,6 +751,51 @@ class Handler(BaseHTTPRequestHandler):
             queue_evaluation(root, [job_id for job_id in ids if job_id in waiting])
         self.reply_career_ops()
 
+    def start_apply(self):
+        data = self.read_json()
+        raw = data.get("job") if isinstance(data, dict) else None
+        job = career_ops.clean(raw)
+        if job is None:
+            return self.send_error(400)
+        root = self.career_ops_dir
+        direct = raw.get("apply_url")
+        job["apply_url"] = direct if isinstance(direct, str) and re.fullmatch(r"https?://\S+", direct) else None
+        with APPLY_LOCK:
+            if applying():
+                return self.reply_json(apply_state(root, error="Another application is running."), 409)
+            if not career_ops.is_ready(root):
+                return self.reply_json(apply_state(root, error=f"There is no career-ops in {root}."), 409)
+            problems = apply.problems(root, LOCAL_MODEL)
+            if problems:
+                return self.reply_json(apply_state(root, error=problems[0]), 409)
+            if not data.get("confirmed"):
+                warnings = []
+                if apply_rules.blacklisted(root, job["company"], apply_rules.start_url(job)):
+                    warnings.append(f"{job['company'] or 'This company'} is on your blacklist in data/blacklist.md.")
+                score = (career_ops.results(root).get(job["id"]) or {}).get("score")
+                if score and float(score) < 4:
+                    warnings.append(f"career-ops scored this job {score}/5 and advises against applying below 4.0.")
+                if warnings:
+                    return self.reply_json(apply_state(root, warnings=warnings), 409)
+            try:
+                new = career_ops.send(root, [raw], datetime.now().date().isoformat())
+            except OSError:
+                new = []
+            if new and not career_ops.local_problems(root, LOCAL_MODEL):
+                queue_evaluation(root, new)
+            APPLY["session"] = apply.Session(job, root, OUTPUT_DIR, LOCAL_MODEL)
+            APPLY["session"].start()
+        self.reply_json(apply_state(root))
+
+    def apply_command(self, name):
+        kinds = {"answer": "answers", "continue": "continue", "submit": "submit", "confirm": "confirm", "cancel": "cancel"}
+        session, data = APPLY["session"], self.read_json()
+        if name not in kinds or session is None:
+            return self.send_error(404)
+        payload = data.get("answers") if isinstance(data, dict) else None
+        error = session.command(kinds[name], payload)
+        self.reply_json(apply_state(self.career_ops_dir, error=error), 409 if error else 200)
+
     def reply_report(self, query):
         job_id = (query.get("id") or [""])[0]
         text = career_ops.report_text(self.career_ops_dir, job_id) if career_ops.ID_RE.fullmatch(job_id) else None
@@ -684,6 +828,7 @@ def serve(args):
         save(db, generated, settings)
     print(f"Viewer: {url}  (Ctrl+C to quit)", flush=True)
     resume_evaluation(Handler.career_ops_dir)
+    DIRECTORY.start(settings)
     if not args.no_open:
         webbrowser.open(url)
     try:
@@ -712,7 +857,7 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(description="Scrape job boards and browse the results")
     p.add_argument("--scrape", action="store_true", help="scrape in the terminal only, without the viewer")
-    p.add_argument("--hours", type=int, default=HOURS_OLD, help="only jobs posted in the last N hours")
+    p.add_argument("--hours", type=int, help="only jobs posted in the last N hours, instead of the posting age in the search settings")
     p.add_argument("--sites", nargs="+", help="sources to query, default: those chosen in the search settings")
     p.add_argument("--fast", action="store_true", help="do not load job descriptions after the search")
     p.add_argument("--csv", action="store_true", help="with --scrape: also write output/jobs.csv")
@@ -730,7 +875,7 @@ def main():
     if not config.ready(settings):
         print(config.NOT_READY)
         sys.exit(1)
-    run_scrape(settings, args.sites or settings["sites"], args.hours, args.fast)
+    run_scrape(settings, args.sites or settings["sites"], args.hours or settings["hours"], args.fast)
     if args.csv:
         import pandas as pd
         db, _ = read_db(title_rules(settings))

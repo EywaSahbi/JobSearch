@@ -384,6 +384,26 @@ def results(root):
     return found
 
 
+def mark_applied(root, job_id, summary, when):
+    found = results(root).get(job_id)
+    if not found:
+        return False
+    run = lambda *args: subprocess.run(["node", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    drafted = lambda item: "approved" in item.get("source", "")
+    answers = {
+        "freeText": [{"question": item["label"], "answer": item["value"]} for item in summary if drafted(item) and not item.get("file")],
+        "fieldValues": [{"field": item["label"], "value": item["value"]} for item in summary if not drafted(item) and not item.get("file")],
+        "files": [{"field": item["label"], "path": item["value"]} for item in summary if item.get("file")],
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "answers.json"
+        path.write_text(json.dumps(answers, ensure_ascii=False), encoding="utf-8")
+        run("application-answers.mjs", "--report", str(root / "reports" / found["report"]), "--input", str(path),
+            "--state", "submitted", "--date", when)
+    number = REPORT_FILE_RE.fullmatch(found["report"]).group(1)
+    return run("set-status.mjs", str(int(number)), "Applied", "--on", when).returncode == 0
+
+
 def report_text(root, job_id):
     found = results(root).get(job_id)
     if not found:

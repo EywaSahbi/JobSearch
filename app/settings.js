@@ -73,7 +73,11 @@ function build() {
             <label class="ss-sub">Drop jobs whose title contains<textarea id="ss-exclude" rows="4" spellcheck="false"></textarea></label>
             <label class="ss-sub">… unless the title contains<textarea id="ss-keep" rows="2" spellcheck="false"></textarea></label>
           </div>
-          <fieldset class="ss-field ss-sources"><legend>Sources</legend><div id="ss-sources"></div></fieldset>
+          <fieldset class="ss-field ss-sources"><legend>Sources</legend><div id="ss-sources"></div>
+            <p id="ss-directory" class="ss-hint"></p>
+            <label class="ss-sub">Posting age <small>only jobs posted within</small>
+              <select id="ss-hours"><option value="24">24 hours</option><option value="72">3 days</option><option value="168">7 days</option><option value="336">14 days</option><option value="720">30 days</option></select></label>
+          </fieldset>
           <label class="ss-field"><span>Company career pages <small>optional, one link per line; read by “Company career sites” in addition to the companies found automatically</small></span>
             <textarea id="ss-companies" rows="3" spellcheck="false" placeholder="https://company.jobs.personio.de"></textarea></label>
         </section>
@@ -203,13 +207,21 @@ function count() {
   $('#ss-count').textContent = `${total} ${total === 1 ? 'search' : 'searches'} per run${extra}`;
 }
 
+function directoryText(d) {
+  if (!d || !d.known) return d && d.running ? 'The company directory is being built for the first time.' : '';
+  const n = (value) => value.toLocaleString('en');
+  return `Career sites on Personio, Greenhouse, Lever, Ashby, JOIN, Softgarden, Recruitee, SmartRecruiters, Teamtailor and Workday. ${n(d.checked)} of ${n(d.known)} sites checked${d.running ? ', still checking' : ''}; ${n(d.near)} companies have jobs near your places or remote.`;
+}
+
 function fill() {
   $('#ss-terms').value = state.terms.join('\n');
   $('#ss-exclude').value = state.exclude_title.join('\n');
   $('#ss-keep').value = state.keep_title.join('\n');
   $('#ss-companies').value = (state.companies || []).join('\n');
+  $('#ss-hours').value = String(state.hours || 168);
   $('#ss-sources').innerHTML = sources.map((s) => {
-    const only = s.countries && s.countries.length === 1 && s.countries[0] === 'de' ? ' <small>Germany only</small>' : '';
+    const only = s.countries && s.countries.length === 1 && s.countries[0] === 'de' ? ' <small>Germany only</small>'
+      : s.name === 'companies' ? ' <small>Personio, Greenhouse …</small>' : '';
     return `<label><input type="checkbox" value="${esc(s.name)}"${state.sites.includes(s.name) ? ' checked' : ''}> ${esc(s.label)}${only}</label>`;
   }).join('');
   $('#ss-q').value = '';
@@ -302,6 +314,7 @@ function collect() {
     exclude_title: lines('#ss-exclude'),
     keep_title: lines('#ss-keep'),
     companies: lines('#ss-companies'),
+    hours: Number($('#ss-hours').value),
   };
 }
 
@@ -346,6 +359,7 @@ async function open(done) {
   }
   sources = data.sources;
   state = JSON.parse(JSON.stringify(data.settings));
+  $('#ss-directory').textContent = directoryText(data.directory);
   fill();
   if (!map) setupMap();
   render();

@@ -1,9 +1,12 @@
+import io
 import json
 import math
 import os
 import re
+import sqlite3
 import threading
 import time
+import zipfile
 
 import requests
 
@@ -12,6 +15,33 @@ USER_AGENT = "JobSearch/1.0 (personal job search tool, run locally)"
 TIMEOUT = 15
 PAUSE = 1.0
 MAX_FAILURES = 3
+
+GEONAMES = "https://download.geonames.org/export/dump"
+OTHER_NAMES_FROM = 15_000
+FAR_TOWN_FROM = 20_000
+SAME_NAME_SHARE = 0.1
+OTHER_NAME = re.compile(r"[A-Za-zÀ-ɏ .'’/-]{4,}")
+COUNTRY_NAMES = {
+    "deutschland": "de", "österreich": "at", "schweiz": "ch", "usa": "us", "united states of america": "us",
+    "uk": "gb", "great britain": "gb", "england": "gb", "scotland": "gb", "wales": "gb", "niederlande": "nl", "netherlands": "nl",
+    "frankreich": "fr", "italien": "it", "spanien": "es", "polen": "pl", "belgien": "be", "czech republic": "cz",
+    **dict.fromkeys((
+        "deutschlandweit", "bundesweit", "norddeutschland", "süddeutschland", "ostdeutschland", "westdeutschland",
+        "baden-württemberg", "bayern", "bavaria", "hessen", "mecklenburg-vorpommern", "niedersachsen", "lower saxony",
+        "nordrhein-westfalen", "north rhine-westphalia", "nrw", "rheinland-pfalz", "saarland", "sachsen", "saxony",
+        "sachsen-anhalt", "schleswig-holstein", "thüringen", "thuringia",
+    ), "de"),
+    **dict.fromkeys((
+        "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut", "delaware", "florida", "hawaii",
+        "idaho", "illinois", "indiana", "iowa", "kansas", "kentucky", "louisiana", "maine", "maryland", "massachusetts",
+        "michigan", "minnesota", "mississippi", "missouri", "montana", "nebraska", "nevada", "new hampshire", "new jersey",
+        "new mexico", "new york", "north carolina", "north dakota", "ohio", "oklahoma", "oregon", "pennsylvania", "rhode island",
+        "south carolina", "south dakota", "tennessee", "texas", "utah", "vermont", "virginia", "washington", "west virginia",
+        "wisconsin", "wyoming",
+    ), "us"),
+}
+ALSO_REGIONS = {"georgia"}
+
 
 class PlaceError(Exception):
     pass
@@ -57,9 +87,81 @@ def parse(item):
     }
 
 
-class Places:
-    def __init__(self, path, get=requests.get, clock=time.monotonic, sleep=time.sleep):
+class Towns:
+    def __init__(self, path, get=requests.get):
         self.path = path
+        self.get = get
+        self.lock = threading.Lock()
+        self.db = None
+
+    def load(self):
+        with self.lock:
+            if self.db is None:
+                if not self.path.exists():
+                    self.build()
+                self.db = sqlite3.connect(self.path, check_same_thread=False)
+        return self
+
+    def download(self, name):
+        res = self.get(f"{GEONAMES}/{name}", headers={"User-Agent": USER_AGENT}, timeout=60)
+        res.raise_for_status()
+        return res.content
+
+    def build(self):
+        packed = zipfile.ZipFile(io.BytesIO(self.download("cities1000.zip")))
+        towns = {}
+        for line in packed.read("cities1000.txt").decode("utf-8").splitlines():
+            field = line.split("\t")
+            country, people = field[8].lower(), int(field[14] or 0)
+            names = {field[1], field[2]}
+            if people >= OTHER_NAMES_FROM:
+                names.update(name for name in field[3].split(",") if OTHER_NAME.fullmatch(name) and not name.isupper())
+            for name in filter(None, map(key, names)):
+                if people >= towns.get((name, country), (0, 0, -1))[2]:
+                    towns[name, country] = (round(float(field[4]), 4), round(float(field[5]), 4), people)
+        countries = {}
+        for line in self.download("countryInfo.txt").decode("utf-8").splitlines():
+            field = line.split("\t")
+            if not line.startswith("#") and len(field) > 4 and key(field[4]) not in ALSO_REGIONS:
+                countries[key(field[4])] = field[0].lower()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.unlink(missing_ok=True)
+        db = sqlite3.connect(tmp)
+        db.execute("create table towns (name text, country text, lat real, lon real, people integer, primary key (name, country)) without rowid")
+        db.execute("create table countries (name text primary key, code text) without rowid")
+        db.executemany("insert into towns values (?, ?, ?, ?, ?)", ((*where, *town) for where, town in towns.items()))
+        db.executemany("insert into countries values (?, ?)", countries.items())
+        db.commit()
+        db.close()
+        os.replace(tmp, self.path)
+
+    def rows(self, query, name):
+        with self.lock:
+            return self.db.execute(query, (name,)).fetchall() if self.db and name else []
+
+    def find(self, text):
+        if len(key(text)) < 3:
+            return []
+        return self.rows("select country, lat, lon, people from towns where name = ? order by people desc", key(text))
+
+    def country(self, text):
+        if re.fullmatch(r"[A-Za-z]{2}", text or ""):
+            return None
+        found = self.rows("select code from countries where name = ?", key(text))
+        return COUNTRY_NAMES.get(key(text)) or (found[0][0] if found else None)
+
+    def countries(self, text, least=0):
+        found = self.find(text)
+        if not found or found[0][3] < least:
+            return set()
+        return {country for country, _, _, people in found if people >= found[0][3] * SAME_NAME_SHARE}
+
+
+class Places:
+    def __init__(self, path, get=requests.get, clock=time.monotonic, sleep=time.sleep, towns=None):
+        self.path = path
+        self.towns = towns or Towns(path.with_name("towns.db"))
         self.get = get
         self.clock = clock
         self.sleep = sleep
@@ -174,8 +276,14 @@ class Places:
             known = self.known(country)
             if name in known:
                 return known[name]
+            towns = self.towns.find(name)
+            point = next(((lat, lon) for code, lat, lon, _ in towns if code == country), None)
+            if point:
+                self.cache.setdefault(country, {})[name] = point
+                self.write()
+                return point
             match = self.local_match(name, known)
-            if match or self.blocked:
+            if match or self.blocked or (towns and towns[0][3] >= FAR_TOWN_FROM):
                 return match
             try:
                 items = self.request("/search", {"q": place(text), "countrycodes": country, "featureType": "settlement", "limit": 1})
